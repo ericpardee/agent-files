@@ -131,8 +131,18 @@ python3 ledger.py --sweep              # distill sessions with new activity
 python3 ledger.py --session <path|id>  # distill one session (hook uses this)
 python3 ledger.py --seed --days 14     # backfill recent sessions
 python3 ledger.py --dream              # weekly consolidation
+python3 ledger.py --scrub              # reduce token shapes already in the ledger
 python3 ledger.py --sweep --dry-run    # any mode: print, write nothing
 ```
+
+Every write reduces token-shaped strings (cloud access keys, GitHub, Slack,
+Atlassian and API tokens, private key blocks, URLs with credentials, 32-hex
+values next to a credential word) to their type and last four characters, so a
+summary that quotes a credential cannot make a secret lint reject the ledger.
+A 32-hex identifier that sits next to a credential word is reduced too, because
+such a lint rejects it either way. `--scrub` applies the same pass to a ledger
+written before this existed, then runs the post-sweep command whether or not
+anything changed, and exits non-zero when that command fails.
 
 ## How the dream pass works
 

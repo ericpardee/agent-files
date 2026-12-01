@@ -6,6 +6,7 @@ Modes:
   --session <path|id>     distill one session now (used by the SessionEnd hook)
   --seed [--days N]       catalog all sessions active in the last N days (default 14)
   --dream                 weekly consolidation pass over the ledger file
+  --scrub                 reduce token-shaped strings already in the ledger file
   --dry-run               with any mode: print what would happen, write nothing
 
 Config comes from <config dir>/session-ledger.env (KEY=VALUE), where the
@@ -992,6 +993,77 @@ def resume_command(info):
     return "claude --resume %s" % info["session_id"]
 
 
+# A summary sometimes quotes a credential the session was looking into. The
+# post-sweep command usually commits the ledger, and a secret lint there rejects
+# the whole file, so these shapes are reduced to a type and the last four
+# characters before anything is written. The rules follow that kind of lint on
+# purpose: a 32-hex value next to a credential word is reduced even when it is
+# an ordinary identifier, because the lint would reject it either way.
+SECRET_SHAPES = [
+    (re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"), "AWS access key"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(r"\bAT[ACB]TT[A-Za-z0-9_\-=]{15,}"), "Atlassian token"),
+    (re.compile(r"\bATBB[A-Za-z0-9]{15,}"), "Bitbucket app password"),
+    (re.compile(r"\bxox[bpoas]-[A-Za-z0-9-]{10,}"), "Slack token"),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}"), "Anthropic key"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{32,}"), "API key"),
+    (re.compile(r"\bAIza[A-Za-z0-9_\-]{30,}"), "Google API key"),
+    (re.compile(r"\bcfut_[A-Za-z0-9]{16,}"), "Cloudflare token"),
+]
+# The header, the encoded body (real or escaped newlines) and the footer.
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?")
+# scheme://user:password@ in any scheme, with or without a user name.
+URL_AT_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/\s:@]*):([^@\s]{1,512})@")
+HEX_SECRET_RE = re.compile(
+    r"(?i)((?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}?)"
+    r"(?<![0-9A-Za-z])[0-9a-f]{28}([0-9a-f]{4})(?![0-9A-Za-z])")
+SCRUB_PASSES = 50
+
+
+def _scrub_url(match):
+    scheme, _, rest = match.groups()
+    if re.match(r"\d+/", rest):
+        # host:port/path with an @ in the path is not a credential pair; encode
+        # the @ so the URL keeps working and no longer has the credential shape.
+        return "%s%s:%s%%40" % (scheme, match.group(2), rest)
+    return "%s[credentials removed]@" % scheme
+
+
+def _until_stable(pattern, repl, text):
+    for _ in range(SCRUB_PASSES):
+        new = pattern.sub(repl, text)
+        if new == text:
+            break
+        text = new
+    return text
+
+
+def scrub_secrets(text):
+    """Reduce token-shaped strings to their type and last four characters."""
+    # URLs first: a token used as the user name goes with the whole pair, and
+    # the marker a later rule would leave must not hide the password from this one.
+    text = _until_stable(URL_AT_RE, _scrub_url, text)
+    text = PRIVATE_KEY_RE.sub("[private key material removed]", text)
+    for pattern, label in SECRET_SHAPES:
+        text = pattern.sub(lambda m, label=label: "[%s ending %s]" % (label, m.group(0)[-4:]), text)
+    # The marker names the kind of value, so a second value after it ("old -> new")
+    # is still next to a credential word on the following pass.
+    text = _until_stable(
+        HEX_SECRET_RE, lambda m: "%s[32-hex secret ending %s]" % (m.group(1), m.group(2)), text)
+    return text
+
+
+def write_ledger(ledger, body):
+    ledger = os.path.realpath(ledger)  # write through a symlink, never replace it
+    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.replace(tmp, ledger)
+
+
 def append_entry(cfg, entry):
     ledger = cfg["LEDGER_FILE"]
     if os.path.isfile(ledger):
@@ -1008,12 +1080,7 @@ def append_entry(cfg, entry):
             insert_at = i + 1
             break
     new_lines = lines[:insert_at] + ["", entry.rstrip()] + lines[insert_at:]
-    body = "\n".join(new_lines).rstrip() + "\n"
-    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(body)
-    os.replace(tmp, ledger)
+    write_ledger(ledger, scrub_secrets("\n".join(new_lines).rstrip() + "\n"))
 
 
 def has_new_activity(path, sid, state, min_new_prompts):
@@ -1096,10 +1163,14 @@ POST_SWEEP_TIMEOUT_SECONDS = 300
 
 
 def run_post_sweep(cfg, what):
-    """Run POST_SWEEP_CMD, if configured, after the ledger changed. Never raises."""
+    """Run POST_SWEEP_CMD, if configured, after the ledger changed. Never raises.
+
+    Returns the command's exit code, 0 when none is configured and 1 when it
+    could not run or timed out.
+    """
     cmd = (cfg.get("POST_SWEEP_CMD") or "").strip()
     if not cmd:
-        return
+        return 0
     try:
         proc = subprocess.run(
             cmd, shell=True, capture_output=True, text=True,
@@ -1107,13 +1178,14 @@ def run_post_sweep(cfg, what):
         )
     except subprocess.TimeoutExpired:
         log("post-sweep command timed out after %ds (%s)" % (POST_SWEEP_TIMEOUT_SECONDS, what))
-        return
+        return 1
     except OSError as exc:
         log("post-sweep command could not run (%s): %s" % (what, exc))
-        return
+        return 1
     tail = (proc.stdout + proc.stderr).strip().splitlines()
     log("post-sweep command exit %d after %s%s"
         % (proc.returncode, what, (": " + tail[-1][:200]) if tail else ""))
+    return proc.returncode
 
 
 # --- modes ---------------------------------------------------------------
@@ -1232,14 +1304,41 @@ def mode_dream(cfg, dry_run):
         log("dream output dropped %d entr%s (%s); restored verbatim at the bottom of the ledger"
             % (len(lost), "y" if len(lost) == 1 else "ies", short))
     shutil.copy2(ledger, ledger + ".bak")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(out.rstrip() + "\n")
-    os.replace(tmp, ledger)
+    write_ledger(ledger, scrub_secrets(out.rstrip() + "\n"))
     log("dream rewrote %s (backup at %s.bak)" % (ledger, ledger))
     run_post_sweep(cfg, "dream")
     print("dream: ledger consolidated, backup at %s.bak" % ledger)
     print("review the '## Promote to memory' section at the top of the ledger")
+
+
+def mode_scrub(cfg, dry_run):
+    """Reduce token shapes already in the ledger, then run the post-sweep command.
+
+    The post-sweep command runs even when nothing changed, so a publish that
+    failed after an earlier scrub can be retried. Returns the number of lines
+    changed (or that a dry run would change).
+    """
+    ledger = cfg["LEDGER_FILE"]
+    if not os.path.isfile(ledger):
+        print("scrub: no ledger file at %s, nothing to do" % ledger)
+        return 0
+    with open(ledger, encoding="utf-8") as fh:
+        content = fh.read()
+    cleaned = scrub_secrets(content)
+    changed = sum(1 for a, b in zip(content.splitlines(), cleaned.splitlines()) if a != b)
+    if cleaned != content and not changed:
+        changed = 1  # a removed multi-line block shifts the lines instead of changing them in place
+    if dry_run:
+        print("scrub dry-run: would change %d line(s) in %s" % (changed, ledger))
+        return changed
+    if changed:
+        write_ledger(ledger, cleaned)
+        log("scrub changed %d line(s) in %s" % (changed, ledger))
+    print("scrub: changed %d line(s)" % changed)
+    code = run_post_sweep(cfg, "scrub")
+    if code:
+        die("scrub: the post-sweep command exited %d, see %s" % (code, LOG_FILE))
+    return changed
 
 
 def main():
@@ -1249,6 +1348,7 @@ def main():
     group.add_argument("--session", metavar="TRANSCRIPT_OR_ID")
     group.add_argument("--seed", action="store_true")
     group.add_argument("--dream", action="store_true")
+    group.add_argument("--scrub", action="store_true")
     ap.add_argument("--days", type=int, default=14, help="window for --seed (default 14)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -1276,6 +1376,8 @@ def main():
             mode_seed(cfg, args.days, args.dry_run)
         elif args.dream:
             mode_dream(cfg, args.dry_run)
+        elif args.scrub:
+            mode_scrub(cfg, args.dry_run)
         clean = True  # die() and any exception skip this line
     finally:
         if not args.dry_run:
