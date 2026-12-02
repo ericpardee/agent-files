@@ -1011,24 +1011,147 @@ SECRET_SHAPES = [
     (re.compile(r"\bAIza[A-Za-z0-9_\-]{30,}"), "Google API key"),
     (re.compile(r"\bcfut_[A-Za-z0-9]{16,}"), "Cloudflare token"),
 ]
-# The header, the encoded body (real or escaped newlines) and the footer.
-PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?")
-# scheme://user:password@ in any scheme, with or without a user name.
-URL_AT_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/\s:@]*):([^@\s]{1,512})@")
+KEY_MARKER = "[private key material removed]"
+URL_MARKER = "[credentials removed]"
+# A PEM header. Its opening hyphens are optional: a summary line that starts
+# with them loses them when the entry is assembled. The footer is read the same way.
+KEY_BEGIN_RE = re.compile(r"BEGIN [A-Z0-9 ]{0,100}?PRIVATE KEY(?: BLOCK)?-{5,}")
+KEY_END_RE = re.compile(r"-*END [A-Z0-9 ]{0,100}?PRIVATE KEY(?: BLOCK)?-*")
+# Between two body lines: white space, an escaped line break, a Markdown quote mark.
+KEY_GAP_RE = re.compile(r"(?:\s|\\+[nrt]|>)+")
+KEY_RUN_RE = re.compile(r"(?:[A-Za-z0-9+/=]|\\/)+")  # "\/" is how JSON may write a slash
+KEY_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
+KEY_ATTR_RE = re.compile(r"(?:Proc-Type|DEK-Info): ?[A-Za-z0-9,\-]{1,80}")
+KEY_LINE_MIN = 20  # a shorter run is a word, or the last line of a body
+KEY_TAIL_RUNS = 4  # short runs read past when looking for the footer
+URL_START_RE = re.compile(r"(?<=[A-Za-z0-9]):(?:\\?/){2}")  # "://", or ":\/\/" as JSON may write it
+URL_AUTH_END_RE = re.compile(r"[/?#\"'`<>\\]")
+URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::[0-9]{0,5})?")
+# The same user:password@ in a URL that is a query value, percent-encoded once.
+URL_ENCODED_RE = re.compile(r"(?i)(%3A%2F%2F)((?:(?!%2F|%3F|%23|%40)[^\s/?#&@\"'`<>\\])*)(?=%40)")
+URL_ENCODED_PAIR_RE = re.compile(r"(?i)(?:%3A|:).")
+SPACE_RE = re.compile(r"\s")
 HEX_SECRET_RE = re.compile(
     r"(?i)((?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}?)"
     r"(?<![0-9A-Za-z])[0-9a-f]{28}([0-9a-f]{4})(?![0-9A-Za-z])")
 SCRUB_PASSES = 50
 
 
-def _scrub_url(match):
-    scheme, _, rest = match.groups()
-    if re.match(r"\d+/", rest):
-        # host:port/path with an @ in the path is not a credential pair; encode
-        # the @ so the URL keeps working and no longer has the credential shape.
-        return "%s%s:%s%%40" % (scheme, match.group(2), rest)
-    return "%s[credentials removed]@" % scheme
+def _scrub_urls(text):
+    """Remove user:password@ from every URL; write an "@" that is not one as "%40".
+
+    Each "://" is read the way RFC 3986 reads it: the authority runs to the
+    first "/", "?" or "#" (or a quote mark or backslash), and what precedes its
+    last "@" is the user and password. When no password is found there and the
+    text after the host's colon is not a port number, that text is a password
+    holding one of those characters, and it runs to the next "@". Anything else
+    has no credentials. A later "@" in such a URL is path or query text; it is
+    written "%40" when a colon precedes the first slash, because a lint reads
+    host:port/path@ as user:password@. Every lookup only moves forward, so a
+    long run without a space costs one pass.
+    """
+    out, done = [], 0          # text[:done] is in out
+    gone = 0                   # where the credentials removed last stop
+    run_end = -1               # where the run of non-space characters being read stops
+    at_sign = -1               # the next "@" in that run, or run_end when it has none
+    plain_from = plain_to = 0  # an "@" in text[plain_from:plain_to] is path or query text
+
+    def copy(upto):
+        nonlocal done
+        lo, hi = max(done, plain_from), min(upto, plain_to)
+        if lo < hi:
+            out.extend((text[done:lo], text[lo:hi].replace("@", "%40"), text[hi:upto]))
+        else:
+            out.append(text[done:upto])
+        done = upto
+
+    for found in URL_START_RE.finditer(text):
+        start = found.end()
+        if found.start() < gone:
+            continue  # inside credentials that are already removed
+        if start > run_end:
+            space = SPACE_RE.search(text, start)
+            run_end = space.start() if space else len(text)
+        stop = URL_AUTH_END_RE.search(text, start, run_end)
+        auth_end = stop.start() if stop else run_end
+        if at_sign < start:
+            at_sign = text.find("@", start, run_end)
+            if at_sign < 0:
+                at_sign = run_end
+        host = start
+        if at_sign < auth_end:
+            split = text.rfind("@", start, auth_end)
+            if 0 <= text.find(":", start, split) < split - 1:
+                copy(start)
+                out.append(URL_MARKER)
+                done = gone = split
+                plain_to = 0  # the marker holds a space, which ends the shape for every URL before it
+                continue
+            host = split + 1  # a user name alone
+            at_sign = text.find("@", auth_end, run_end)
+            if at_sign < 0:
+                at_sign = run_end
+        if at_sign == run_end:
+            continue  # no "@" after the host, so nothing here reads as credentials
+        if not URL_HOST_RE.fullmatch(text, host, auth_end):
+            copy(start)
+            out.append(URL_MARKER)
+            done = gone = at_sign
+            plain_to = 0
+            continue
+        slash = text.find("/", start, run_end)
+        if plain_to != run_end and text.find(":", start, run_end if slash < 0 else slash) >= 0:
+            copy(auth_end)
+            plain_from, plain_to = auth_end, run_end
+    copy(len(text))
+    return URL_ENCODED_RE.sub(
+        lambda m: m.group(1) + URL_MARKER if URL_ENCODED_PAIR_RE.search(m.group(2)) else m.group(0),
+        "".join(out))
+
+
+def _key_block_end(text, pos):
+    """Where the private key block whose header ends at pos stops."""
+    end = pos
+    while True:  # header attributes and full body lines
+        gap = KEY_GAP_RE.match(text, pos)
+        here = gap.end() if gap else pos
+        foot = KEY_END_RE.match(text, here)
+        if foot:
+            return foot.end()
+        item = KEY_ATTR_RE.match(text, here)
+        if not item:
+            item = KEY_RUN_RE.match(text, here)
+            # A commit hash is as long as a body line, but a body line is never all hex.
+            if not item or item.end() - here < KEY_LINE_MIN or KEY_HEX_RE.fullmatch(text, here, item.end()):
+                break
+        pos = end = item.end()
+    # The last body line is shorter. It belongs to the block only when the footer
+    # follows it; with no footer nothing tells it from the next word.
+    for _ in range(KEY_TAIL_RUNS):
+        gap = KEY_GAP_RE.match(text, pos)
+        run = KEY_RUN_RE.match(text, gap.end() if gap else pos)
+        if not run:
+            break
+        pos = run.end()
+        gap = KEY_GAP_RE.match(text, pos)
+        foot = KEY_END_RE.match(text, gap.end() if gap else pos)
+        if foot:
+            return foot.end()
+    return end
+
+
+def _key_spans(text):
+    """(start, end) of each private key block in text: header, body and footer."""
+    spans, floor = [], 0
+    while True:
+        head = KEY_BEGIN_RE.search(text, floor)
+        if not head:
+            return spans
+        start = head.start()
+        while start > floor and text[start - 1] == "-":
+            start -= 1
+        floor = _key_block_end(text, head.end())
+        spans.append((start, floor))
 
 
 def _until_stable(pattern, repl, text):
@@ -1040,19 +1163,39 @@ def _until_stable(pattern, repl, text):
     return text
 
 
-def scrub_secrets(text):
-    """Reduce token-shaped strings to their type and last four characters."""
+def _scrub(text, keep_lines=False):
     # URLs first: a token used as the user name goes with the whole pair, and
     # the marker a later rule would leave must not hide the password from this one.
-    text = _until_stable(URL_AT_RE, _scrub_url, text)
-    text = PRIVATE_KEY_RE.sub("[private key material removed]", text)
+    text = _scrub_urls(text)
+    parts, done = [], 0
+    for start, end in _key_spans(text):
+        parts += [text[done:start], KEY_MARKER]
+        if keep_lines:
+            # One line per line of the block, none of them equal to the line it stands for.
+            parts.append("\n\0" * text.count("\n", start, end))
+        done = end
+    text = "".join(parts) + text[done:]
     for pattern, label in SECRET_SHAPES:
         text = pattern.sub(lambda m, label=label: "[%s ending %s]" % (label, m.group(0)[-4:]), text)
     # The marker names the kind of value, so a second value after it ("old -> new")
     # is still next to a credential word on the following pass.
-    text = _until_stable(
+    return _until_stable(
         HEX_SECRET_RE, lambda m: "%s[32-hex secret ending %s]" % (m.group(1), m.group(2)), text)
-    return text
+
+
+def scrub_secrets(text):
+    """Reduce token-shaped strings to their type and last four characters."""
+    return _scrub(text)
+
+
+def scrub_line_count(text):
+    """How many lines of text a scrub changes or removes.
+
+    Only a private key block spans lines, so the comparison runs against a
+    scrub that keeps one line for each line of a removed block.
+    """
+    kept = _scrub(text, keep_lines=True).split("\n")
+    return sum(1 for old, new in zip(text.split("\n"), kept) if old != new)
 
 
 def write_ledger(ledger, body):
@@ -1325,13 +1468,11 @@ def mode_scrub(cfg, dry_run):
     with open(ledger, encoding="utf-8") as fh:
         content = fh.read()
     cleaned = scrub_secrets(content)
-    changed = sum(1 for a, b in zip(content.splitlines(), cleaned.splitlines()) if a != b)
-    if cleaned != content and not changed:
-        changed = 1  # a removed multi-line block shifts the lines instead of changing them in place
+    changed = scrub_line_count(content)
     if dry_run:
         print("scrub dry-run: would change %d line(s) in %s" % (changed, ledger))
         return changed
-    if changed:
+    if cleaned != content:
         write_ledger(ledger, cleaned)
         log("scrub changed %d line(s) in %s" % (changed, ledger))
     print("scrub: changed %d line(s)" % changed)
@@ -1364,6 +1505,10 @@ def main():
     else:
         locked = acquire_lock()
     if not locked:
+        if args.scrub:
+            # A scrub is asked for by hand; stepping aside quietly would read as a clean ledger.
+            die("scrub: another run holds the lock (%s), so nothing was changed; "
+                "run it again when that run has ended" % LOCK_DIR)
         # another instance (hook vs cron) is running; exit quietly
         sys.exit(0)
     clean = False
