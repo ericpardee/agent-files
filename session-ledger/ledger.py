@@ -999,17 +999,20 @@ def resume_command(info):
 # characters before anything is written. The rules follow that kind of lint on
 # purpose: a 32-hex value next to a credential word is reduced even when it is
 # an ordinary identifier, because the lint would reject it either way.
+# A prefix starts at a word boundary, or right after an escaped line break: in
+# "\\nghp_..." the "n" is a letter, so no boundary is there.
+_EDGE = r"(?:\b|(?<=\\[nrt]))"
 SECRET_SHAPES = [
     (re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"), "AWS access key"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}"), "GitHub token"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "GitHub token"),
-    (re.compile(r"\bAT[ACB]TT[A-Za-z0-9_\-=]{15,}"), "Atlassian token"),
-    (re.compile(r"\bATBB[A-Za-z0-9]{15,}"), "Bitbucket app password"),
-    (re.compile(r"\bxox[bpoas]-[A-Za-z0-9-]{10,}"), "Slack token"),
-    (re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}"), "Anthropic key"),
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{32,}"), "API key"),
-    (re.compile(r"\bAIza[A-Za-z0-9_\-]{30,}"), "Google API key"),
-    (re.compile(r"\bcfut_[A-Za-z0-9]{16,}"), "Cloudflare token"),
+    (re.compile(_EDGE + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(_EDGE + r"AT[ACB]TT[A-Za-z0-9_\-=]{15,}"), "Atlassian token"),
+    (re.compile(_EDGE + r"ATBB[A-Za-z0-9]{15,}"), "Bitbucket app password"),
+    (re.compile(_EDGE + r"xox[bpoas]-[A-Za-z0-9-]{10,}"), "Slack token"),
+    (re.compile(_EDGE + r"sk-ant-[A-Za-z0-9_\-]{16,}"), "Anthropic key"),
+    (re.compile(_EDGE + r"sk-[A-Za-z0-9_\-]{32,}"), "API key"),
+    (re.compile(_EDGE + r"AIza[A-Za-z0-9_\-]{30,}"), "Google API key"),
+    (re.compile(_EDGE + r"cfut_[A-Za-z0-9]{16,}"), "Cloudflare token"),
 ]
 KEY_MARKER = "[private key material removed]"
 URL_MARKER = "[credentials removed]"
@@ -1025,11 +1028,13 @@ KEY_GAP_RE = re.compile(r"(?:\s|\\+[nrt]|>)+")
 KEY_RUN_RE = re.compile(r"(?:[A-Za-z0-9+/=]|\\/)+")  # "\/" is how JSON may write a slash
 # A header line inside the block ("Proc-Type: 4,ENCRYPTED", "Version: GnuPG v2"):
 # its words run to the end of the line, or to the first body line or the footer
-# when the lines were joined into one.
-KEY_ATTR_RE = re.compile(
-    r"(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):"
-    r"(?:[ \t]*(?!-*END )(?![A-Za-z0-9+/=]{20})[^\s\\]+)?"
-    r"(?:[ \t]+(?!-*END )(?![A-Za-z0-9+/=]{20})[^\s\\]+){0,40}")
+# when the lines were joined into one. Both counts are capped so that a block
+# is read in a bounded number of steps.
+KEY_ATTR_RE = re.compile(r"(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):")
+KEY_BLANK_RE = re.compile(r"[ \t]*")
+KEY_WORD_RE = re.compile(r"[^\s\\]+")
+KEY_ATTR_LINES = 8
+KEY_ATTR_WORDS = 40
 # With no footer after it, a run counts as a body line only when it looks like
 # one: 20 characters or more, an upper-case letter and a digit or "+" among
 # them, not all hex (a commit hash), and not running on into a path or a name
@@ -1046,13 +1051,19 @@ URL_AUTH_END_RE = re.compile(r"[/?#]")
 # port ends the URL in running text ("(https://host:8443),").
 URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::[0-9]{0,5})?(?:(?<=[0-9\]])[)\]}>\"'`].*)?")
 # The same user:password@ in a URL that is a query value, percent-encoded once.
-URL_ENCODED_RE = re.compile(r"(?i)(%3A%2F%2F)((?:(?!%2F|%3F|%23|%40)[^\s/?#&@\"'`<>\\])*)(?=%40)")
+URL_ENCODED_RE = re.compile(r"(?i)(%3A%2F%2F)((?:(?!%2F|%3F|%23|%40)[^\s/?#&@\\])*)(?=%40)")
 URL_ENCODED_PAIR_RE = re.compile(r"(?i)(?:%3A|:).")
 SPACE_RE = re.compile(r"\s")
 # A 32-hex value, and a credential word with at most 40 characters after it.
+# The word starts where a name part starts: after anything but a letter or a
+# digit ("API_TOKEN", "x-api-key"), or at a capital inside a name ("accessToken").
+# "tiktoken" does not hold one.
 HEX_VALUE_RE = re.compile(r"(?i)(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])")
-HEX_WORD_RE = re.compile(r"(?i)(?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}\Z")
-HEX_REACH = 50  # the longest credential word plus the 40 characters
+HEX_WORD_RE = re.compile(
+    r"(?:(?<![0-9A-Za-z])(?i:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)"
+    r"|(?<=[0-9a-z])(?:Auth[_ -]?[Tt]oken|Token|Secret|Password|Passwd|Api[_ -]?[Kk]ey))"
+    r"\b[^\n]{0,40}\Z")
+HEX_REACH = 51  # the character before the longest credential word, the word, and the 40 characters
 
 
 def _scrub_urls(text):
@@ -1114,8 +1125,8 @@ def _scrub_urls(text):
                 at_sign = run_end
         if at_sign == run_end:
             continue  # no "@" after the host, so nothing here reads as credentials
-        scheme = text[max(0, found.start() - 5):found.start()].lower()
-        if not URL_HOST_RE.fullmatch(text, host, auth_end) and not scheme.endswith("ssh"):
+        scheme = text[max(0, found.start() - 5):found.start()]
+        if not URL_HOST_RE.fullmatch(text, host, auth_end) and not scheme.lower().endswith("ssh"):
             # An ssh URL is often written scp-style ("ssh://git@host:org/repo.git@v1"), so
             # there the text after the colon is a path. Its password, when it has one, sits
             # before the "@" of the authority and is already removed above.
@@ -1127,7 +1138,7 @@ def _scrub_urls(text):
         if plain_to == run_end or found.group() != "://":
             continue
         if not scheme.endswith(("http", "https")):
-            continue  # the lint reads only http and https, so any other URL keeps its "@"
+            continue  # the lint reads only http and https, in lower case; any other URL keeps its "@"
         slash = text.find("/", start, run_end)
         if text.find(":", start, run_end if slash < 0 else slash) >= 0:
             copy(auth_end)
@@ -1144,6 +1155,20 @@ def _is_key_line(text, start, end):
                 and not KEY_HEX_RE.fullmatch(text, start, end))
 
 
+def _key_attr_end(text, pos):
+    """Where the header line whose name ends at pos stops."""
+    for _ in range(KEY_ATTR_WORDS):
+        here = KEY_BLANK_RE.match(text, pos).end()
+        word = KEY_WORD_RE.match(text, here)
+        if not word or KEY_END_RE.match(text, here):
+            break
+        run = KEY_RUN_RE.match(text, here)
+        if run and run.end() >= word.end() and _is_key_line(text, here, run.end()):
+            break  # the first body line, when the lines were joined into one
+        pos = word.end()
+    return pos
+
+
 def _key_block_end(text, pos):
     """Where the private key block whose header ends at pos stops.
 
@@ -1151,7 +1176,7 @@ def _key_block_end(text, pos):
     lines. Without one it ends after the last of the runs that look like body
     lines, read up to the first run that does not.
     """
-    end, body, top = pos, True, True  # top: still among the header lines
+    end, body, top = pos, True, KEY_ATTR_LINES  # top: header lines that may still follow
     while True:
         gap = KEY_GAP_RE.match(text, pos)
         here = gap.end() if gap else pos
@@ -1160,12 +1185,13 @@ def _key_block_end(text, pos):
             return foot.end()
         item = KEY_ATTR_RE.match(text, here) if top else None
         if item:
-            pos = item.end()
+            pos = _key_attr_end(text, item.end())
+            top -= 1
             continue
         item = KEY_RUN_RE.match(text, here)
         if not item:
             return end
-        top = False
+        top = 0
         pos = item.end()
         body = body and _is_key_line(text, here, pos)
         if body:
@@ -1211,8 +1237,11 @@ def _scrub_hex(text):
 
 
 def _scrub(text, keep_lines=False):
-    # URLs first: a token used as the user name goes with the whole pair, and
-    # the marker a later rule would leave must not hide the password from this one.
+    # The hex rule measures a distance, and every marker changes distances. So it
+    # runs here, on the text as the lint would measure it, and again at the end.
+    text = _scrub_hex(text)
+    # URLs before the token shapes: a token used as the user name goes with the whole
+    # pair, and the marker a later rule would leave must not hide the password from this one.
     text = _scrub_urls(text)
     parts, done = [], 0
     for start, end in _key_spans(text):

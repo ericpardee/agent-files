@@ -158,6 +158,11 @@ then reads as `host:port`. The other is a line of a key block that has no
 footer, when the line is shorter than 20 characters or holds no upper-case
 letter or no digit: nothing tells it from a word or a path.
 
+One shape is removed although it holds no password: two Markdown links side by
+side with nothing between them but punctuation, the first a `host:port` URL
+with no path and the second holding an `@`, read as one URL with a user and a
+password and become a single `[credentials removed]` marker.
+
 `--scrub` applies the same pass to a ledger written before this existed, then
 runs the post-sweep command whether or not anything changed. It exits non-zero
 when that command fails, and when another run holds the lock (nothing is

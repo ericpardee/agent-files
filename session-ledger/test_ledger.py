@@ -634,6 +634,46 @@ def test_scrub_covers_env_style_names_and_rotations():
     assert "ending aaaa" in out and "ending bbbb" in out and "ending cccc" in out
 
 
+def test_scrub_reduces_a_token_that_follows_an_escaped_line_break():
+    pat = "github_pat_" + "A1b2C3d4E5" * 3
+    gh = "ghp_" + "a" * 32 + "WXYZ"
+    ant = "sk-ant-" + "b" * 24 + "QRST"
+    for esc in ("\\n", "\\r\\n", "\\t"):
+        out = ledger.scrub_secrets("log%s%s%s%s%s%s end" % (esc, pat, esc, gh, esc, ant))
+        assert pat not in out and gh not in out and ant not in out, esc
+        assert out.count(" ending ") == 3 and out.endswith(" end")
+    out = ledger.scrub_secrets("x" + pat)
+    assert pat not in out and "GitHub token ending " in out  # no boundary before it, as in the lint
+    slug = "risk-assessment-for-the-new-deployment-pipeline-v2"
+    assert ledger.scrub_secrets(slug) == slug
+
+
+def test_scrub_reduces_a_hex_value_whatever_the_markers_before_it_do_to_the_distance():
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    hex_lint = (r"(?i)\b(?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}?"
+                r"(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])")
+    longer = ["password for account %s is %s" % (_aws_key("5VEQ"), hex32),  # a marker longer than what it replaces
+              "password https://bob:x@example.com/p %s" % hex32]
+    shorter = "password: %s %s" % (_key_block(join=" "), hex32)             # a marker shorter than what it replaces
+    assert all(re.search(hex_lint, text) for text in longer) and not re.search(hex_lint, shorter)
+    for text in longer + [shorter]:
+        out = ledger.scrub_secrets(text)
+        assert hex32 not in out and "32-hex secret ending cdef" in out, text
+        assert "AKIA" not in out and "bob:x" not in out and _BODY not in out
+        assert not re.search(hex_lint, out)
+        assert ledger.scrub_secrets(out) == out
+
+
+def test_scrub_keeps_a_hex_value_after_a_word_that_only_ends_like_a_credential_word():
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    for word in ("tiktoken", "TIKTOKEN", "detoken", "mypassword2", "nosecret"):
+        text = "%s checksum %s" % (word, hex32)
+        assert ledger.scrub_secrets(text) == text, word
+    for word in ("token", "API_TOKEN", "x-api-key", "accessToken", "clientSecret", "dbPassword", "myApiKey", "oauth_token"):
+        out = ledger.scrub_secrets("%s=%s" % (word, hex32))
+        assert out == "%s=[32-hex secret ending cdef]" % word, word
+
+
 def test_scrub_reduces_a_long_run_of_hex_values_in_one_pass():
     values = ["%032x" % (n * 0x10001 + 7) for n in range(1, 121)]
     out = ledger.scrub_secrets("token: " + " ".join(values) + " done")
@@ -731,6 +771,19 @@ def test_scrub_removes_an_armored_key_block_with_its_armor_headers():
     for join in ("\n", " ", "\\n"):
         out = ledger.scrub_secrets("a %s b" % join.join(rows))
         assert out == "a [private key material removed] b", join
+
+
+def test_scrub_removes_an_armored_key_block_whatever_its_comment_says():
+    footer = "%sEND PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH)
+    for comment in ("AutomatedReleaseEngineering@example.com", "AutomatedReleaseEngineeringTeam",
+                    "Build20261201ReleaseKeyForDeploy", "https://example.com/keys?id=0xA1B2C3D4E5F60718293A", ""):
+        rows = ["%sBEGIN PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH), "Comment: %s" % comment, "", _BODY, _BODY, _LAST,
+                "=Xy9Z", footer]
+        for join in ("\n", " ", "\\n"):
+            out = ledger.scrub_secrets("a %s b" % join.join(rows))
+            assert out == "a [private key material removed] b", (comment, join)
+        cut = ledger.scrub_secrets("a %s\n- Resume: later" % "\n".join(rows[:-3]))
+        assert _BODY not in cut and cut.endswith("\n- Resume: later"), comment
 
 
 def test_scrub_removes_a_whole_block_whatever_the_width_of_its_lines():
@@ -864,6 +917,19 @@ def test_scrub_keeps_an_ssh_url_written_with_a_colon_before_its_path():
     assert out == "ssh://[credentials removed]@example.com:2222/x and sftp://[credentials removed]@example.com/x"
 
 
+def test_scrub_removes_a_percent_encoded_password_whose_user_name_holds_a_quote_mark():
+    for user in ("o'brien", 'o"brien', "o`brien", "o<brien>"):
+        out = ledger.scrub_secrets("GET https://proxy.example/fetch?url=https%%3A%%2F%%2F%s%%3Ahunter2pw%%40example.com ok" % user)
+        assert out == "GET https://proxy.example/fetch?url=https%3A%2F%2F[credentials removed]%40example.com ok", user
+
+
+def test_scrub_rewrites_an_at_sign_only_for_the_lower_case_schemes_the_lint_reads():
+    text = "HTTPS://registry.example:8443/@team/pkg and Http://localhost:3000/@me"
+    assert ledger.scrub_secrets(text) == text
+    assert not re.search(_URL_LINT, text)
+    assert ledger.scrub_secrets(text.lower()) == text.lower().replace("@", "%40")
+
+
 def test_scrub_reads_a_url_that_starts_where_another_authority_ends():
     out = ledger.scrub_secrets("via https://relay.example://bob:hunter2pw@example.com/x")
     assert out == "via https://relay.example://[credentials removed]@example.com/x"
@@ -942,6 +1008,8 @@ def test_scrub_stays_fast_on_long_unbroken_text():
         ("BEGIN " * 30 + "PRIVATE KEY" + _DASH + " ") * (n // 200),
         "PRIVATE KEY " * (n // 12) + _DASH,
         "token: " + " ".join("%032x" % i for i in range(n // 33)),
+        ("Comment: " + header + "\n") * (n // 10),
+        (header + "\n" + "Comment: a b c\n" * 20) * (n // 400),
         "token " * (n // 6) + "0123456789abcdef" * 2,
         "@" * n,
         "://" * (n // 3),
