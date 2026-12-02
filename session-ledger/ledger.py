@@ -1032,7 +1032,8 @@ KEY_RUN_RE = re.compile(r"(?:[A-Za-z0-9+/=]|\\/)+")  # "\/" is how JSON may writ
 # is read in a bounded number of steps.
 KEY_ATTR_RE = re.compile(r"(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):")
 KEY_BLANK_RE = re.compile(r"[ \t]*")
-KEY_WORD_RE = re.compile(r"[^\s\\]+")
+KEY_WORD_RE = re.compile(r"\S+")
+KEY_WORD_ESCAPED_RE = re.compile(r"(?:(?!\\+[nrt])\S)+")  # in a block whose line breaks are written "\\n"
 KEY_ATTR_LINES = 8
 KEY_ATTR_WORDS = 40
 # With no footer after it, a run counts as a body line only when it looks like
@@ -1049,7 +1050,7 @@ URL_START_RE = re.compile(r"(?<=[A-Za-z0-9]):(?:\\?/){2}")  # "://", or ":\/\/" 
 URL_AUTH_END_RE = re.compile(r"[/?#]")
 # host, host:port, [v6] or [v6]:port. A closing bracket or quote mark after the
 # port ends the URL in running text ("(https://host:8443),").
-URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::[0-9]{0,5})?(?:(?<=[0-9\]])[)\]}>\"'`].*)?")
+URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::0*[0-9]{0,5})?(?:(?<=[0-9\]])[)\]}>\"'`].*)?")
 # The same user:password@ in a URL that is a query value, percent-encoded once.
 URL_ENCODED_RE = re.compile(r"(?i)(%3A%2F%2F)((?:(?!%2F|%3F|%23|%40)[^\s/?#&@\\])*)(?=%40)")
 URL_ENCODED_PAIR_RE = re.compile(r"(?i)(?:%3A|:).")
@@ -1064,6 +1065,11 @@ HEX_WORD_RE = re.compile(
     r"|(?<=[0-9a-z])(?:Auth[_ -]?[Tt]oken|Token|Secret|Password|Passwd|Api[_ -]?[Kk]ey))"
     r"\b[^\n]{0,40}\Z")
 HEX_REACH = 51  # the character before the longest credential word, the word, and the 40 characters
+HEX_MARKER = "[32-hex secret ending %s]"
+# What stands for the marker while the URL, key and token rules run: it holds
+# no space, so a URL around it is still read as one URL.
+HEX_HOLD = "\x01%s\x02"
+HEX_HOLD_RE = re.compile("\x01([0-9A-Fa-f]{4})\x02")
 
 
 def _scrub_urls(text):
@@ -1155,11 +1161,11 @@ def _is_key_line(text, start, end):
                 and not KEY_HEX_RE.fullmatch(text, start, end))
 
 
-def _key_attr_end(text, pos):
+def _key_attr_end(text, pos, word_re):
     """Where the header line whose name ends at pos stops."""
     for _ in range(KEY_ATTR_WORDS):
         here = KEY_BLANK_RE.match(text, pos).end()
-        word = KEY_WORD_RE.match(text, here)
+        word = word_re.match(text, here)
         if not word or KEY_END_RE.match(text, here):
             break
         run = KEY_RUN_RE.match(text, here)
@@ -1177,6 +1183,8 @@ def _key_block_end(text, pos):
     lines, read up to the first run that does not.
     """
     end, body, top = pos, True, KEY_ATTR_LINES  # top: header lines that may still follow
+    # "C:\\keys" in a header line is a path, unless this block writes its line breaks as "\\n".
+    word_re = KEY_WORD_ESCAPED_RE if text.startswith("\\", pos) else KEY_WORD_RE
     while True:
         gap = KEY_GAP_RE.match(text, pos)
         here = gap.end() if gap else pos
@@ -1185,7 +1193,7 @@ def _key_block_end(text, pos):
             return foot.end()
         item = KEY_ATTR_RE.match(text, here) if top else None
         if item:
-            pos = _key_attr_end(text, item.end())
+            pos = _key_attr_end(text, item.end(), word_re)
             top -= 1
             continue
         item = KEY_RUN_RE.match(text, here)
@@ -1218,20 +1226,22 @@ def _key_spans(text):
         spans.append((start, floor))
 
 
-def _scrub_hex(text):
+def _scrub_hex(text, written=HEX_MARKER):
     """Reduce each 32-hex value that follows a credential word on its line.
 
     One pass, left to right: the marker written for a value names the kind of
     value, so the next one ("old -> new") is next to a credential word too.
+    The distance is always measured with the marker, also when a placeholder
+    is written in its place.
     """
-    out, done, seen = [], 0, ""  # seen: the last characters written
+    out, done, seen = [], 0, ""  # seen: the last characters, as the reader will see them
     for value in HEX_VALUE_RE.finditer(text):
         seen = (seen + text[max(done, value.start() - HEX_REACH):value.start()])[-HEX_REACH:]
-        piece = value.group()
+        piece = shown = value.group()
         if HEX_WORD_RE.search(seen):
-            piece = "[32-hex secret ending %s]" % piece[-4:]
+            piece, shown = written % piece[-4:], HEX_MARKER % piece[-4:]
         out += [text[done:value.start()], piece]
-        seen = (seen + piece)[-HEX_REACH:]
+        seen = (seen + shown)[-HEX_REACH:]
         done = value.end()
     return "".join(out) + text[done:]
 
@@ -1239,7 +1249,10 @@ def _scrub_hex(text):
 def _scrub(text, keep_lines=False):
     # The hex rule measures a distance, and every marker changes distances. So it
     # runs here, on the text as the lint would measure it, and again at the end.
-    text = _scrub_hex(text)
+    # Text that already holds the placeholder's characters gets only the last pass.
+    hold = "\x01" not in text and "\x02" not in text
+    if hold:
+        text = _scrub_hex(text, HEX_HOLD)
     # URLs before the token shapes: a token used as the user name goes with the whole
     # pair, and the marker a later rule would leave must not hide the password from this one.
     text = _scrub_urls(text)
@@ -1253,6 +1266,8 @@ def _scrub(text, keep_lines=False):
     text = "".join(parts) + text[done:]
     for pattern, label in SECRET_SHAPES:
         text = pattern.sub(lambda m, label=label: "[%s ending %s]" % (label, m.group(0)[-4:]), text)
+    if hold:
+        text = HEX_HOLD_RE.sub(lambda m: HEX_MARKER % m.group(1), text)
     return _scrub_hex(text)
 
 
@@ -1277,6 +1292,8 @@ def write_ledger(ledger, body):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
+    if os.path.exists(ledger):
+        shutil.copymode(ledger, tmp)  # the temporary file is private; the ledger may be shared
     os.replace(tmp, ledger)
 
 
@@ -1520,6 +1537,9 @@ def mode_dream(cfg, dry_run):
         log("dream output dropped %d entr%s (%s); restored verbatim at the bottom of the ledger"
             % (len(lost), "y" if len(lost) == 1 else "ies", short))
     shutil.copy2(ledger, ledger + ".bak")
+    if scrub_secrets(content) != content:
+        # The backup sits next to the ledger and is usually published with it.
+        write_ledger(ledger + ".bak", scrub_secrets(content))
     write_ledger(ledger, scrub_secrets(out.rstrip() + "\n"))
     log("dream rewrote %s (backup at %s.bak)" % (ledger, ledger))
     run_post_sweep(cfg, "dream")
@@ -1530,25 +1550,33 @@ def mode_dream(cfg, dry_run):
 def mode_scrub(cfg, dry_run):
     """Reduce token shapes already in the ledger, then run the post-sweep command.
 
-    The post-sweep command runs even when nothing changed, so a publish that
-    failed after an earlier scrub can be retried. Returns the number of lines
-    changed (or that a dry run would change).
+    The backup the dream pass leaves next to the ledger gets the same pass,
+    because it is usually published with the ledger. The post-sweep command
+    runs even when nothing changed, so a publish that failed after an earlier
+    scrub can be retried. Returns the number of ledger lines changed (or that
+    a dry run would change).
     """
     ledger = cfg["LEDGER_FILE"]
     if not os.path.isfile(ledger):
         print("scrub: no ledger file at %s, nothing to do" % ledger)
         return 0
-    with open(ledger, encoding="utf-8") as fh:
-        content = fh.read()
-    cleaned = scrub_secrets(content)
-    changed = scrub_line_count(content)
+    counts = []
+    for path in (ledger, ledger + ".bak"):
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            content = fh.read()
+        cleaned = scrub_secrets(content)
+        counts.append(scrub_line_count(content))
+        if dry_run:
+            print("scrub dry-run: would change %d line(s) in %s" % (counts[-1], path))
+        elif cleaned != content:
+            write_ledger(path, cleaned)
+            log("scrub changed %d line(s) in %s" % (counts[-1], path))
+    changed = counts[0]
     if dry_run:
-        print("scrub dry-run: would change %d line(s) in %s" % (changed, ledger))
         return changed
-    if cleaned != content:
-        write_ledger(ledger, cleaned)
-        log("scrub changed %d line(s) in %s" % (changed, ledger))
-    print("scrub: changed %d line(s)" % changed)
+    print("scrub: changed %d line(s)%s" % (changed, ", and %d in the backup" % counts[1] if counts[1:] and counts[1] else ""))
     code = run_post_sweep(cfg, "scrub")
     if code:
         die("scrub: the post-sweep command exited %d, see %s" % (code, LOG_FILE))

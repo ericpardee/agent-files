@@ -163,8 +163,9 @@ side with nothing between them but punctuation, the first a `host:port` URL
 with no path and the second holding an `@`, read as one URL with a user and a
 password and become a single `[credentials removed]` marker.
 
-`--scrub` applies the same pass to a ledger written before this existed, then
-runs the post-sweep command whether or not anything changed. It exits non-zero
+`--scrub` applies the same pass to a ledger written before this existed and to
+the `.bak` file the dream pass leaves next to it, then runs the post-sweep
+command whether or not anything changed. It exits non-zero
 when that command fails, and when another run holds the lock (nothing is
 changed then; run it again). With `--dry-run` it prints how many lines it would
 change or remove.

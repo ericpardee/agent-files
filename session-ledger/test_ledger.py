@@ -776,7 +776,8 @@ def test_scrub_removes_an_armored_key_block_with_its_armor_headers():
 def test_scrub_removes_an_armored_key_block_whatever_its_comment_says():
     footer = "%sEND PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH)
     for comment in ("AutomatedReleaseEngineering@example.com", "AutomatedReleaseEngineeringTeam",
-                    "Build20261201ReleaseKeyForDeploy", "https://example.com/keys?id=0xA1B2C3D4E5F60718293A", ""):
+                    "Build20261201ReleaseKeyForDeploy", "https://example.com/keys?id=0xA1B2C3D4E5F60718293A", "",
+                    "exported from C:\\keys", "C:\\keys\\deploy (old)"):
         rows = ["%sBEGIN PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH), "Comment: %s" % comment, "", _BODY, _BODY, _LAST,
                 "=Xy9Z", footer]
         for join in ("\n", " ", "\\n"):
@@ -930,6 +931,28 @@ def test_scrub_rewrites_an_at_sign_only_for_the_lower_case_schemes_the_lint_read
     assert ledger.scrub_secrets(text.lower()) == text.lower().replace("@", "%40")
 
 
+def test_scrub_removes_a_url_password_when_a_hex_value_sits_in_the_same_url():
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    out = ledger.scrub_secrets("db https://token-%s:hunter2pw@example.com/x ok" % hex32)
+    assert out == "db https://[credentials removed]@example.com/x ok"
+    out = ledger.scrub_secrets("password https://bob:%s@example.com/x ok" % hex32)
+    assert out == "password https://[credentials removed]@example.com/x ok"
+    out = ledger.scrub_secrets("secret=%s&next=https://bob:hunter2pw@example.com/x" % hex32)
+    assert out == "secret=[32-hex secret ending cdef]&next=https://[credentials removed]@example.com/x"
+    out = ledger.scrub_secrets("token at https://host.example:8443/%s@x ok" % hex32)
+    assert out == "token at https://host.example:8443/[32-hex secret ending cdef]%40x ok"
+    assert not re.search(_URL_LINT, out)
+    odd = "kept \x01abcd\x02 as it is, token %s" % hex32  # control characters the scrub uses as a placeholder
+    assert ledger.scrub_secrets(odd) == "kept \x01abcd\x02 as it is, token [32-hex secret ending cdef]"
+
+
+def test_scrub_keeps_a_url_whose_port_is_written_with_leading_zeros():
+    text = "redis://cache.example:006379/0?client=a@b and https://host.example:0008443/x"
+    assert ledger.scrub_secrets(text) == text
+    out = ledger.scrub_secrets("https://bob:1234567/x@example.com")
+    assert out == "https://[credentials removed]@example.com"  # seven digits are no port
+
+
 def test_scrub_reads_a_url_that_starts_where_another_authority_ends():
     out = ledger.scrub_secrets("via https://relay.example://bob:hunter2pw@example.com/x")
     assert out == "via https://relay.example://[credentials removed]@example.com/x"
@@ -1040,6 +1063,48 @@ def test_scrub_counts_each_line_of_a_removed_block_once(tmp_path, monkeypatch):
     after = path.read_text()
     assert len(before.splitlines()) - len(after.splitlines()) == block_lines - 1
     assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=True) == 0
+
+
+def test_scrub_mode_also_scrubs_the_backup_the_dream_pass_left(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    backup = tmp_path / "ledger.md.bak"
+    key = _aws_key("5VEQ")
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: nothing secret\n")
+    backup.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % key)
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    ran = []
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: ran.append(what))
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=True) == 0
+    assert key in backup.read_text() and ran == []
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == 0
+    assert key not in backup.read_text() and "ending 5VEQ" in backup.read_text()
+    assert ran == ["scrub"]
+
+
+def test_dream_leaves_a_backup_without_token_shapes(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    key = _aws_key("5VEQ")
+    content = ledger.LEDGER_HEADER + "\n\n## 2026-09-06 entry\n- Outcome: saw %s\n" % key
+    path.write_text(content)
+    monkeypatch.setattr(ledger, "run_claude", lambda *a, **k: (content, None))
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "ledger.log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 0)
+    ledger.mode_dream({"LEDGER_FILE": str(path), "MODEL": "claude-sonnet-5-5"}, dry_run=False)
+    backup = (tmp_path / "ledger.md.bak").read_text()
+    assert key not in path.read_text() and key not in backup
+    assert backup == ledger.scrub_secrets(content)
+
+
+def test_a_ledger_write_keeps_the_mode_of_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % _aws_key("5VEQ"))
+    os.chmod(path, 0o640)
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 0)
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == 1
+    assert os.stat(path).st_mode & 0o777 == 0o640
+    ledger.append_entry({"LEDGER_FILE": str(path)}, "## 2026-01-02 | claude | new | 22222222\n- Outcome: ok")
+    assert os.stat(path).st_mode & 0o777 == 0o640 and "22222222" in path.read_text()
 
 
 def _run_main(monkeypatch, tmp_path, ledger_path, *argv):
