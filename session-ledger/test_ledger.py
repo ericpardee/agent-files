@@ -4,6 +4,7 @@ Run: cd session-ledger && uv run --with pytest pytest -q
 """
 import json
 import os
+import re
 import sys
 
 import pytest
@@ -485,3 +486,652 @@ def test_a_typed_session_has_no_started_line(tmp_path, monkeypatch):
 
 def test_the_default_excerpt_holds_a_long_session():
     assert int(ledger.DEFAULTS["MAX_EXCERPT_CHARS"]) >= 40000
+
+
+# --- secret shapes -----------------------------------------------------------
+# The sample values are assembled at run time so this file never holds a string
+# with a real token shape.
+
+def _aws_key(last4):
+    return "AKIA" + "ABCDEFGHIJKL" + last4
+
+
+def test_scrub_keeps_the_type_and_last_four_of_a_token_shape():
+    key = _aws_key("5VEQ")
+    out = ledger.scrub_secrets("asked whether the same access key (%s) exists" % key)
+    assert key not in out
+    assert "AWS access key ending 5VEQ" in out
+
+
+def test_scrub_leaves_ordinary_ledger_text_alone():
+    text = ("- Outcome: PR 275 merged at a08f8a0; token rotation is still open\n"
+            "- Resume: `claude --resume 0025e872-0f67-4d20-a27e-f5241fc6c0ad` (in /srv/work)\n"
+            "- Commit 3608df1906668405a0cf370b67056e1e2cf7dba3 on https://example.com/a/b")
+    assert ledger.scrub_secrets(text) == text
+
+
+def test_scrub_covers_tokens_urls_with_credentials_and_hex_secrets():
+    gh = "ghp_" + "a" * 32 + "WXYZ"
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    text = "pushed with %s to https://bob:hunter2@example.com/x; auth token %s" % (gh, hex32)
+    out = ledger.scrub_secrets(text)
+    assert gh not in out and "hunter2" not in out and hex32 not in out
+    assert "GitHub token ending WXYZ" in out
+    assert "https://[credentials removed]@example.com/x" in out
+    assert "32-hex secret ending cdef" in out
+
+
+def test_scrub_is_idempotent():
+    once = ledger.scrub_secrets("key %s" % _aws_key("1234"))
+    assert ledger.scrub_secrets(once) == once
+
+
+def test_append_entry_scrubs_the_new_entry_and_older_lines(tmp_path):
+    path = tmp_path / "ledger.md"
+    old_key = _aws_key("OLD1")
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | old | 11111111\n- Outcome: saw %s\n" % old_key)
+    new_key = _aws_key("NEW2")
+    ledger.append_entry({"LEDGER_FILE": str(path)},
+                        "## 2026-01-02 | claude | new | 22222222\n- Outcome: tested %s" % new_key)
+    body = path.read_text()
+    assert old_key not in body and new_key not in body
+    assert "ending OLD1" in body and "ending NEW2" in body
+
+
+def test_scrub_mode_rewrites_the_ledger_and_runs_the_post_sweep_command(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    key = _aws_key("5VEQ")
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % key)
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    ran = []
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: ran.append(what))
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == 1
+    assert key not in path.read_text() and "ending 5VEQ" in path.read_text()
+    assert ran == ["scrub"]
+
+
+def test_scrub_mode_leaves_a_clean_ledger_untouched_but_still_publishes(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: nothing secret\n")
+    before = path.stat().st_mtime_ns
+    ran = []
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: ran.append(what))
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == 0
+    assert path.stat().st_mtime_ns == before
+    assert ran == ["scrub"]  # a publish that failed after an earlier scrub can be retried
+
+
+def test_scrub_dry_run_writes_nothing(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    key = _aws_key("5VEQ")
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % key)
+    ran = []
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: ran.append(what))
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=True) == 1
+    assert key in path.read_text() and ran == []
+
+
+def test_scrub_mode_fails_when_the_post_sweep_command_fails(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % _aws_key("5VEQ"))
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 3)
+    monkeypatch.setattr(ledger, "notify_failure", lambda msg: None)
+    with pytest.raises(SystemExit) as exc:
+        ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False)
+    assert exc.value.code == 1
+    assert "ending 5VEQ" in path.read_text()  # the cleaned ledger is kept for the retry
+
+
+def test_scrub_removes_a_whole_private_key_block():
+    dashes = "-" * 5
+    body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" * 3
+    block = "%sBEGIN RSA PRIVATE KEY%s\n%s\n%s\n%sEND RSA PRIVATE KEY%s" % (dashes, dashes, body, body, dashes, dashes)
+    out = ledger.scrub_secrets("- Outcome: found a key\n%s\n- Resume: later" % block)
+    assert body not in out and "END RSA PRIVATE KEY" not in out
+    assert "[private key material removed]" in out and "- Resume: later" in out
+    escaped = "key %sBEGIN PRIVATE KEY%s\\n%s\\n%sEND PRIVATE KEY%s, then rotated" % (dashes, dashes, body, dashes, dashes)
+    out = ledger.scrub_secrets(escaped)
+    assert body not in out and out.endswith(", then rotated")
+
+
+def test_scrub_covers_newer_github_token_formats():
+    app = "ghs_" + "12345_" + "a" * 40 + "WXYZ"
+    refresh = "ghr_" + "b" * 40 + "QRST"
+    out = ledger.scrub_secrets("installation %s and refresh %s" % (app, refresh))
+    assert app not in out and refresh not in out
+    assert "GitHub token ending WXYZ" in out and "GitHub token ending QRST" in out
+
+
+def test_scrub_removes_credentials_from_any_url_scheme():
+    out = ledger.scrub_secrets("db postgresql://app:s3cretpw@example.com/app and https://:onlypw@example.com/api")
+    assert "s3cretpw" not in out and "onlypw" not in out
+    assert "postgresql://[credentials removed]@example.com/app" in out
+    assert "https://[credentials removed]@example.com/api" in out
+
+
+def test_scrub_removes_the_password_when_the_user_name_is_a_token():
+    url = "https://%s:hunter2pw@example.com/x" % _aws_key("5VEQ")
+    out = ledger.scrub_secrets("pushed to %s" % url)
+    assert "hunter2pw" not in out and "AKIA" not in out
+    assert "https://[credentials removed]@example.com/x" in out
+
+
+def test_scrub_keeps_host_and_port_when_the_at_sign_is_in_the_path():
+    out = ledger.scrub_secrets("see https://registry.example:8443/@team/pkg/@scope and http://localhost:3000/a")
+    assert "https://registry.example:8443/%40team/pkg/%40scope" in out
+    assert "http://localhost:3000/a" in out
+
+
+def test_scrub_covers_env_style_names_and_rotations():
+    old = "0123456789abcdef0123456789ab" + "aaaa"
+    new = "fedcba9876543210fedcba987654" + "bbbb"
+    third = "00112233445566778899aabbccdd" + "cccc"
+    out = ledger.scrub_secrets("API_TOKEN=%s and REDIS_PASSWORD=%s" % (old, new))
+    assert old not in out and new not in out
+    out = ledger.scrub_secrets("token: %s -> %s -> %s" % (old, new, third))
+    assert old not in out and new not in out and third not in out
+    assert "ending aaaa" in out and "ending bbbb" in out and "ending cccc" in out
+
+
+def test_scrub_reduces_a_token_that_follows_an_escaped_line_break():
+    pat = "github_pat_" + "A1b2C3d4E5" * 3
+    gh = "ghp_" + "a" * 32 + "WXYZ"
+    ant = "sk-ant-" + "b" * 24 + "QRST"
+    for esc in ("\\n", "\\r\\n", "\\t"):
+        out = ledger.scrub_secrets("log%s%s%s%s%s%s end" % (esc, pat, esc, gh, esc, ant))
+        assert pat not in out and gh not in out and ant not in out, esc
+        assert out.count(" ending ") == 3 and out.endswith(" end")
+    out = ledger.scrub_secrets("x" + pat)
+    assert pat not in out and "GitHub token ending " in out  # no boundary before it, as in the lint
+    slug = "risk-assessment-for-the-new-deployment-pipeline-v2"
+    assert ledger.scrub_secrets(slug) == slug
+
+
+def test_scrub_reduces_a_hex_value_whatever_the_markers_before_it_do_to_the_distance():
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    hex_lint = (r"(?i)\b(?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}?"
+                r"(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])")
+    longer = ["password for account %s is %s" % (_aws_key("5VEQ"), hex32),  # a marker longer than what it replaces
+              "password https://bob:x@example.com/p %s" % hex32]
+    shorter = "password: %s %s" % (_key_block(join=" "), hex32)             # a marker shorter than what it replaces
+    assert all(re.search(hex_lint, text) for text in longer) and not re.search(hex_lint, shorter)
+    for text in longer + [shorter]:
+        out = ledger.scrub_secrets(text)
+        assert hex32 not in out and "32-hex secret ending cdef" in out, text
+        assert "AKIA" not in out and "bob:x" not in out and _BODY not in out
+        assert not re.search(hex_lint, out)
+        assert ledger.scrub_secrets(out) == out
+
+
+def test_scrub_keeps_a_hex_value_after_a_word_that_only_ends_like_a_credential_word():
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    for word in ("tiktoken", "TIKTOKEN", "detoken", "mypassword2", "nosecret"):
+        text = "%s checksum %s" % (word, hex32)
+        assert ledger.scrub_secrets(text) == text, word
+    for word in ("token", "API_TOKEN", "x-api-key", "accessToken", "clientSecret", "dbPassword", "myApiKey", "oauth_token"):
+        out = ledger.scrub_secrets("%s=%s" % (word, hex32))
+        assert out == "%s=[32-hex secret ending cdef]" % word, word
+
+
+def test_scrub_reduces_a_long_run_of_hex_values_in_one_pass():
+    values = ["%032x" % (n * 0x10001 + 7) for n in range(1, 121)]
+    out = ledger.scrub_secrets("token: " + " ".join(values) + " done")
+    assert not any(value in out for value in values)
+    assert out.count("[32-hex secret ending ") == len(values) and out.endswith(" done")
+    assert ledger.scrub_secrets(out) == out
+    far = "token " + "x" * 41 + " " + values[0]
+    assert ledger.scrub_secrets(far) == far  # more than 40 characters after the word
+
+
+def test_writing_through_a_symlink_keeps_the_link(tmp_path):
+    target = tmp_path / "real" / "ledger.md"
+    target.parent.mkdir()
+    target.write_text(ledger.LEDGER_HEADER + "\n")
+    link = tmp_path / "ledger.md"
+    link.symlink_to(target)
+    ledger.append_entry({"LEDGER_FILE": str(link)}, "## 2026-01-02 | claude | new | 22222222\n- Outcome: ok")
+    assert link.is_symlink()
+    assert "22222222" in target.read_text()
+
+
+# --- secret shapes: private keys in the forms an entry really holds ----------
+
+_DASH = "-" * 5
+_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" * 2   # one 64-character body line
+_LAST = "q83vEjRWeJA="                           # a short final body line
+_URL_LINT = r"https?://[^/\s:]+:[^@\s]+@"        # the shape a secret lint reads as user:password@
+_KEY_LINT = "%sBEGIN [A-Z ]*PRIVATE KEY%s" % (_DASH, _DASH)
+
+
+def _key_block(label="RSA ", prefix="", join="\n", lines=3, footer=True):
+    rows = ["%sBEGIN %sPRIVATE KEY%s" % (_DASH, label, _DASH)] + [_BODY] * lines + [_LAST]
+    if footer:
+        rows.append("%sEND %sPRIVATE KEY%s" % (_DASH, label, _DASH))
+    return join.join(prefix + row for row in rows)
+
+
+def test_scrub_removes_a_key_whose_header_and_footer_lost_their_opening_hyphens():
+    text = "- Outcome: found BEGIN RSA PRIVATE KEY%s %s %s %s END RSA PRIVATE KEY%s in the repo" % (
+        _DASH, _BODY, _BODY, _LAST, _DASH)
+    assert ledger.scrub_secrets(text) == "- Outcome: found [private key material removed] in the repo"
+
+
+def test_a_key_block_in_a_distilled_summary_never_reaches_the_ledger(tmp_path, monkeypatch):
+    # Continuation lines lose their leading hyphens when the entry is assembled, so the header
+    # and the footer reach the scrub without them.
+    info = _claude_turns(tmp_path, [("2026-10-24T18:00:00.000Z", "why does the deploy fail")])
+    reply = "- Outcome: The deploy key was pasted into the chat:\n%s\n- Artifacts: none" % _key_block("OPENSSH ")
+    monkeypatch.setattr(ledger, "run_claude", lambda prompt, cfg: (reply, None))
+    entry, err = ledger.distill_session(info, {"MAX_EXCERPT_CHARS": 10000})
+    assert err is None and _BODY in entry
+    path = tmp_path / "ledger.md"
+    ledger.append_entry({"LEDGER_FILE": str(path)}, entry)
+    body = path.read_text()
+    assert _BODY not in body and _LAST not in body and "PRIVATE KEY" not in body
+    assert "- Outcome: The deploy key was pasted into the chat: [private key material removed]" in body.splitlines()
+    assert "- Artifacts: none" in body.splitlines()
+    assert "- Resume: `claude --resume " in body
+
+
+def test_scrub_removes_a_key_block_quoted_with_markdown_prefixes():
+    for prefix in ("> ", ">", "> > ", "    "):
+        text = "- Outcome: the key was\n%s\n- Resume: later" % _key_block("", prefix=prefix)
+        out = ledger.scrub_secrets(text)
+        assert _BODY not in out and _LAST not in out and "PRIVATE KEY" not in out, prefix
+        assert out == "- Outcome: the key was\n%s[private key material removed]\n- Resume: later" % prefix
+
+
+def test_scrub_removes_a_key_block_in_every_line_joining_an_entry_can_hold():
+    for join in ("\n", " ", "\\n", "\\r\\n", "\r\n", "\\\\n"):
+        text = "key %s, then rotated" % _key_block("EC ", join=join)
+        assert ledger.scrub_secrets(text) == "key [private key material removed], then rotated", join
+
+
+def test_scrub_removes_a_key_body_whose_slashes_are_json_escaped():
+    body = _BODY[:30] + "\\/" + _BODY[30:50] + "\\/" + _BODY[50:]
+    text = 'key "%sBEGIN PRIVATE KEY%s\\n%s\\n%s\\n%sEND PRIVATE KEY%s\\n" found' % (
+        _DASH, _DASH, body, body, _DASH, _DASH)
+    assert "\\/" in text and "\\n" in text
+    assert ledger.scrub_secrets(text) == 'key "[private key material removed]\\n" found'
+
+
+def test_scrub_removes_the_body_of_a_passphrase_protected_key():
+    rows = ["%sBEGIN RSA PRIVATE KEY%s" % (_DASH, _DASH), "Proc-Type: 4,ENCRYPTED",
+            "DEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF", "", _BODY, _BODY, _LAST,
+            "%sEND RSA PRIVATE KEY%s" % (_DASH, _DASH)]
+    for join in ("\n", " "):
+        assert ledger.scrub_secrets("a\n%s\nb" % join.join(rows)) == "a\n[private key material removed]\nb"
+
+
+def test_scrub_removes_an_armored_key_block_with_its_armor_headers():
+    rows = ["%sBEGIN PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH), "Version: GnuPG v2.0.22 (GNU/Linux)",
+            "Comment: exported for the deploy host", "", _BODY, _BODY, _LAST, "=Xy9Z",
+            "%sEND PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH)]
+    for join in ("\n", " ", "\\n"):
+        out = ledger.scrub_secrets("a %s b" % join.join(rows))
+        assert out == "a [private key material removed] b", join
+
+
+def test_scrub_removes_an_armored_key_block_whatever_its_comment_says():
+    footer = "%sEND PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH)
+    for comment in ("AutomatedReleaseEngineering@example.com", "AutomatedReleaseEngineeringTeam",
+                    "Build20261201ReleaseKeyForDeploy", "https://example.com/keys?id=0xA1B2C3D4E5F60718293A", "",
+                    "exported from C:\\keys", "C:\\keys\\deploy (old)"):
+        rows = ["%sBEGIN PGP PRIVATE KEY BLOCK%s" % (_DASH, _DASH), "Comment: %s" % comment, "", _BODY, _BODY, _LAST,
+                "=Xy9Z", footer]
+        for join in ("\n", " ", "\\n"):
+            out = ledger.scrub_secrets("a %s b" % join.join(rows))
+            assert out == "a [private key material removed] b", (comment, join)
+        cut = ledger.scrub_secrets("a %s\n- Resume: later" % "\n".join(rows[:-3]))
+        assert _BODY not in cut and cut.endswith("\n- Resume: later"), comment
+
+
+def test_scrub_removes_a_whole_block_whatever_the_width_of_its_lines():
+    for width in (16, 8, 19, 76):
+        body = (_BODY * 4)[:128]
+        rows = ["%sBEGIN PRIVATE KEY%s" % (_DASH, _DASH)]
+        rows += [body[i:i + width] for i in range(0, len(body), width)]
+        rows.append("%sEND PRIVATE KEY%s" % (_DASH, _DASH))
+        for join in ("\n", " "):
+            assert ledger.scrub_secrets("a\n%s\nb" % join.join(rows)) == "a\n[private key material removed]\nb", width
+
+
+def test_scrub_keeps_a_path_or_a_name_that_follows_a_key_header():
+    header = "%sBEGIN RSA PRIVATE KEY%s" % (_DASH, _DASH)
+    for after in (" /etc/ssl/private/server.pem", " /etc/ssl/private/serverkey", " /srv/app/Project1/keys/server.pem",
+                  " src/components/LoginFormContainer", " 3608DF1906668405A0CF370B67056E1E2CF7DBA3",
+                  " AbstractSingletonProxyFactoryBean was renamed"):
+        text = "- Artifacts: %s%s\n- Open threads: none" % (header, after)
+        assert ledger.scrub_secrets(text) == "- Artifacts: [private key material removed]%s\n- Open threads: none" % after
+
+
+def test_scrub_removes_a_key_header_whatever_the_length_of_its_label():
+    for label in (" " * 150, "RSA " * 60, "X" * 101 + " "):
+        text = "saw %sBEGIN %sPRIVATE KEY%s %s and stopped" % (_DASH, label, _DASH, _BODY)
+        out = ledger.scrub_secrets(text)
+        assert out == "saw [private key material removed] and stopped"
+        assert not re.search(_KEY_LINT, out)
+
+
+def test_scrub_removes_a_cut_off_key_line_that_ends_a_sentence():
+    header = "%sBEGIN PRIVATE KEY%s" % (_DASH, _DASH)
+    out = ledger.scrub_secrets("- Outcome: the log printed %s %s. It was rotated.\n- Artifacts: none" % (header, _BODY))
+    assert out == "- Outcome: the log printed [private key material removed]. It was rotated.\n- Artifacts: none"
+
+
+def test_scrub_keeps_prose_that_only_looks_like_a_key_header_line():
+    header = "%sBEGIN PRIVATE KEY%s" % (_DASH, _DASH)
+    text = "- Outcome: the lint flags %s Comment: tracked in the plan, Version: 2 of it shipped\n- Artifacts: none" % header
+    assert ledger.scrub_secrets(text) == text.replace(header, "[private key material removed]")
+
+
+def test_scrub_removes_a_key_block_that_has_no_footer_and_keeps_the_next_line():
+    text = "- Outcome: the paste was cut off\n%s\n- Resume: later\n\n## 2026-01-02 | claude | next | 22222222\n" % (
+        _key_block(footer=False, lines=4))
+    out = ledger.scrub_secrets(text)
+    assert _BODY not in out
+    assert out.splitlines()[1] == "[private key material removed]"
+    assert "- Resume: later" in out.splitlines() and "## 2026-01-02 | claude | next | 22222222" in out.splitlines()
+
+
+def test_scrub_leaves_the_text_around_a_key_header_alone():
+    header = "%sBEGIN PRIVATE KEY%s" % (_DASH, _DASH)
+    footer = "%sEND PRIVATE KEY%s" % (_DASH, _DASH)
+    sha = "3608df1906668405a0cf370b67056e1e2cf7dba3"
+    text = ("- Outcome: the lint rejects a %s header in any file\n"
+            "- Artifacts: commit %s %s\n"
+            "- Open threads: none\n\n"
+            "## 2026-01-02 | claude | next | 22222222\n"
+            "- Outcome: a key sits between %s and %s\n" % (header, header, sha, header, footer))
+    assert ledger.scrub_secrets(text) == (
+        "- Outcome: the lint rejects a [private key material removed] header in any file\n"
+        "- Artifacts: commit [private key material removed] %s\n"
+        "- Open threads: none\n\n"
+        "## 2026-01-02 | claude | next | 22222222\n"
+        "- Outcome: a key sits between [private key material removed]\n" % sha)
+
+
+# --- secret shapes: URL credentials ------------------------------------------
+
+def test_scrub_removes_a_url_password_of_any_length():
+    for password in ("x" * 513, "x" * 5000, "ab/cd?ef#" + "x" * 600):
+        out = ledger.scrub_secrets("pushed to https://bob:%s@example.com/x and stopped" % password)
+        assert out == "pushed to https://[credentials removed]@example.com/x and stopped"
+
+
+def test_scrub_removes_the_credentials_of_a_url_nested_in_a_query_string():
+    out = ledger.scrub_secrets("GET https://proxy.example:8443/fetch?url=https://app:hunter2pw@example.com/db ok")
+    assert out == "GET https://proxy.example:8443/fetch?url=https://[credentials removed]@example.com/db ok"
+    encoded = "https%3A%2F%2Fapp%3Ahunter2pw%40example.com%2Fdb"
+    out = ledger.scrub_secrets("GET https://proxy.example:8443/fetch?url=%s ok" % encoded)
+    assert out == "GET https://proxy.example:8443/fetch?url=https%3A%2F%2F[credentials removed]%40example.com%2Fdb ok"
+    half = ledger.scrub_secrets("GET https://proxy.example:8443/fetch?url=https%3A%2F%2Fapp:hunter2pw%40example.com ok")
+    assert half == "GET https://proxy.example:8443/fetch?url=https%3A%2F%2F[credentials removed]%40example.com ok"
+    plain = "GET https://proxy.example:8443/fetch?url=https%3A%2F%2Fexample.com%2Fa%3Fmail%3Ddev%40example.com ok"
+    assert ledger.scrub_secrets(plain) == plain
+
+
+def test_scrub_removes_url_credentials_written_with_json_escaped_slashes():
+    out = ledger.scrub_secrets('{"dsn":"https:\\/\\/bob:hunter2pw@example.com\\/x"}')
+    assert out == '{"dsn":"https:\\/\\/[credentials removed]@example.com\\/x"}'
+
+
+def test_scrub_removes_a_password_with_a_slash_after_a_user_name_with_an_at_sign():
+    out = ledger.scrub_secrets("upload to ftp://bob@example.com:hun/ter2@example.com/site failed")
+    assert out == "upload to ftp://[credentials removed]@example.com/site failed"
+    plain = "clone ssh://git@github.com:org/repo.git or https://bob@example.com:8443/a"
+    assert ledger.scrub_secrets(plain) == plain
+
+
+def test_scrub_removes_a_password_whose_user_name_holds_a_quote_mark():
+    for user in ("o'brien", 'o"brien', "o`brien", "o<brien", "o\\brien"):
+        out = ledger.scrub_secrets("db https://%s:hunter2pw@example.com/db ok" % user)
+        assert out == "db https://[credentials removed]@example.com/db ok", user
+
+
+def test_scrub_keeps_both_urls_of_adjacent_markdown_links():
+    text = "[web](https://host.example:8443),[repo](ssh://git@github.com/org/repo)"
+    out = ledger.scrub_secrets(text)
+    assert out == "[web](https://host.example:8443),[repo](ssh://git%40github.com/org/repo)"
+    assert not re.search(_URL_LINT, out)
+    for closer in (")", "]", ">", '"', "'", "`"):
+        text = "see <https://host.example:8443%s and dev@example.com" % closer
+        assert ledger.scrub_secrets(text) == text
+        text = "[a](https://host.example:8443%s,[b](https://example.com/dev@example.com)" % closer
+        assert ledger.scrub_secrets(text) == text.replace("@", "%40")
+
+
+def test_scrub_rewrites_an_at_sign_only_in_the_urls_a_lint_would_reject():
+    text = ("ssh://proxy.example:22/fetch?url=ssh://git@github.com/org/repo and "
+            "docker://registry.example:5000/img@sha256:0a1b and file://C:/work/a@b and "
+            "redis://cache.example:6379/0?client=a@b and https:\\/\\/host.example:8443\\/@scope")
+    assert ledger.scrub_secrets(text) == text
+    assert not re.search(_URL_LINT, text)
+
+
+def test_scrub_keeps_an_ssh_url_written_with_a_colon_before_its_path():
+    text = ("pip install git+ssh://git@github.com:org/repo.git@v1 and "
+            "git clone ssh://github.com:org/repo.git@main and rsync+ssh://backup.example:data/dir@snap")
+    assert ledger.scrub_secrets(text) == text
+    out = ledger.scrub_secrets("ssh://bob:hunter2pw@example.com:2222/x and sftp://bob:pa/ss@example.com/x")
+    assert out == "ssh://[credentials removed]@example.com:2222/x and sftp://[credentials removed]@example.com/x"
+
+
+def test_scrub_removes_a_percent_encoded_password_whose_user_name_holds_a_quote_mark():
+    for user in ("o'brien", 'o"brien', "o`brien", "o<brien>"):
+        out = ledger.scrub_secrets("GET https://proxy.example/fetch?url=https%%3A%%2F%%2F%s%%3Ahunter2pw%%40example.com ok" % user)
+        assert out == "GET https://proxy.example/fetch?url=https%3A%2F%2F[credentials removed]%40example.com ok", user
+
+
+def test_scrub_rewrites_an_at_sign_only_for_the_lower_case_schemes_the_lint_reads():
+    text = "HTTPS://registry.example:8443/@team/pkg and Http://localhost:3000/@me"
+    assert ledger.scrub_secrets(text) == text
+    assert not re.search(_URL_LINT, text)
+    assert ledger.scrub_secrets(text.lower()) == text.lower().replace("@", "%40")
+
+
+def test_scrub_removes_a_url_password_when_a_hex_value_sits_in_the_same_url():
+    hex32 = "0123456789abcdef0123456789ab" + "cdef"
+    out = ledger.scrub_secrets("db https://token-%s:hunter2pw@example.com/x ok" % hex32)
+    assert out == "db https://[credentials removed]@example.com/x ok"
+    out = ledger.scrub_secrets("password https://bob:%s@example.com/x ok" % hex32)
+    assert out == "password https://[credentials removed]@example.com/x ok"
+    out = ledger.scrub_secrets("secret=%s&next=https://bob:hunter2pw@example.com/x" % hex32)
+    assert out == "secret=[32-hex secret ending cdef]&next=https://[credentials removed]@example.com/x"
+    out = ledger.scrub_secrets("token at https://host.example:8443/%s@x ok" % hex32)
+    assert out == "token at https://host.example:8443/[32-hex secret ending cdef]%40x ok"
+    assert not re.search(_URL_LINT, out)
+    odd = "kept \x01abcd\x02 as it is, token %s" % hex32  # control characters the scrub uses as a placeholder
+    assert ledger.scrub_secrets(odd) == "kept \x01abcd\x02 as it is, token [32-hex secret ending cdef]"
+
+
+def test_scrub_keeps_a_url_whose_port_is_written_with_leading_zeros():
+    text = "redis://cache.example:006379/0?client=a@b and https://host.example:0008443/x"
+    assert ledger.scrub_secrets(text) == text
+    out = ledger.scrub_secrets("https://bob:1234567/x@example.com")
+    assert out == "https://[credentials removed]@example.com"  # seven digits are no port
+
+
+def test_scrub_reads_a_url_that_starts_where_another_authority_ends():
+    out = ledger.scrub_secrets("via https://relay.example://bob:hunter2pw@example.com/x")
+    assert out == "via https://relay.example://[credentials removed]@example.com/x"
+
+
+def test_scrub_keeps_an_ipv6_host_port_and_path():
+    out = ledger.scrub_secrets("see https://[::1]:8443/docs/@scope and http://[2001:db8::1]:3000/a and https://[::1]/@x")
+    assert out == "see https://[::1]:8443/docs/%40scope and http://[2001:db8::1]:3000/a and https://[::1]/%40x"
+    out = ledger.scrub_secrets("db postgresql://app:hunter2pw@[::1]:5432/app")
+    assert out == "db postgresql://[credentials removed]@[::1]:5432/app"
+
+
+def test_scrub_leaves_urls_without_a_password_alone():
+    text = ("clone ssh://git@github.com/org/repo.git or git@github.com:org/repo.git, "
+            "see https://example.com/@scope/pkg and https://medium.example/@name/post?ref=a@b "
+            "and http://localhost:3000/a and https://example.com:8443/a/b?x=1#frag "
+            "and https://bob@example.com/x and file:///tmp/a@b")
+    assert ledger.scrub_secrets(text) == text
+
+
+def test_scrub_output_never_keeps_the_shape_a_lint_reads_as_url_credentials():
+    samples = [
+        "https://bob:hunter2@example.com/x",
+        "https://bob:pa/ss@example.com/x",
+        "https://bob:p@ss@example.com/x",
+        "https://registry.example:8443/@team/pkg/@scope",
+        "https://[::1]:8443/docs/@scope",
+        "https://proxy.example:8443/fetch?url=https://app:hunter2pw@example.com/db",
+        "https://proxy.example:8443/fetch?url=ssh://git@github.com/org/repo",
+        "https://example.com?next=a:b@c",
+        "https://bob@example.com:8443/@scope",
+        '{"url":"http://localhost:3000","mail":"dev@example.com"}',
+        "https://a.example:1/x@y?u=https://u:hunter2pw@example.com/z@w",
+    ]
+    for sample in samples:
+        out = ledger.scrub_secrets(sample)
+        assert not re.search(_URL_LINT, out), sample
+        assert "hunter2" not in out and "pa/ss" not in out and "p@ss" not in out, sample
+        assert ledger.scrub_secrets(out) == out, sample
+    assert ledger.scrub_secrets(samples[7]) == "https://example.com?next=a:b%40c"
+    assert ledger.scrub_secrets(samples[8]) == "https://bob@example.com:8443/%40scope"
+    assert ledger.scrub_secrets(samples[9]) == '{"url":"http://[credentials removed]@example.com"}'
+
+
+def test_scrub_is_idempotent_and_lint_clean_on_generated_text():
+    import random
+    rng = random.Random(20261201)
+    header = "%sBEGIN RSA PRIVATE KEY%s" % (_DASH, _DASH)
+    parts = ["https://", "x://", "ssh://", "a", "bob", ":", "@", "/", "?", "#", " ", "\n", "8443", "[::1]", '"', "%40",
+             "pw", "host.example", header, header[5:], "%sEND RSA PRIVATE KEY%s" % (_DASH, _DASH), "END RSA PRIVATE KEY",
+             _DASH, _BODY, _LAST, "\\n", "> ", "Proc-Type: 4,ENCRYPTED", _aws_key("5VEQ"), "token ", "0123456789abcdef" * 2]
+    for _ in range(3000):
+        text = "".join(rng.choice(parts) for _ in range(rng.randint(1, 14)))
+        out = ledger.scrub_secrets(text)
+        assert ledger.scrub_secrets(out) == out, repr(text)
+        assert not re.search(_URL_LINT, out), repr(text)
+        assert not re.search(_KEY_LINT, out), repr(text)
+        assert out.count("\n") <= text.count("\n")
+
+
+def test_scrub_stays_fast_on_long_unbroken_text():
+    import time
+    n = 200000
+    header = "%sBEGIN RSA PRIVATE KEY%s" % (_DASH, _DASH)
+    cases = [
+        "a://b:c/" * (n // 8),                      # many URLs in one run, no @
+        "https://h:1/" * (n // 12) + "@x",          # many host:port URLs before one @
+        "https://bob:" + "x" * n + "@example.com",  # one very long password
+        "a." * (n // 2),                            # scheme characters with no scheme
+        "-" * n,
+        "BEGIN " * (n // 6),
+        header * (n // len(header)),
+        (header + " " + "A" * 30 + " ") * (n // 60),
+        header + " " + "ab " * (n // 3),
+        (header + " ab" * 40 + " ") * (n // 150),
+        ("BEGIN " * 30 + "PRIVATE KEY" + _DASH + " ") * (n // 200),
+        "PRIVATE KEY " * (n // 12) + _DASH,
+        "token: " + " ".join("%032x" % i for i in range(n // 33)),
+        ("Comment: " + header + "\n") * (n // 10),
+        (header + "\n" + "Comment: a b c\n" * 20) * (n // 400),
+        "token " * (n // 6) + "0123456789abcdef" * 2,
+        "@" * n,
+        "://" * (n // 3),
+    ]
+    start = time.monotonic()
+    for case in cases:
+        out = ledger.scrub_secrets(case)
+        assert ledger.scrub_secrets(out) == out
+    assert time.monotonic() - start < 20
+
+
+# --- scrub mode --------------------------------------------------------------
+
+def test_scrub_counts_each_line_of_a_removed_block_once(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    tail = "".join("\n## 2026-01-%02d | claude | t | 0000000%d\n- Outcome: nothing secret\n" % (d, d) for d in range(2, 9))
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-09 | claude | x | 11111111\n- Outcome: the key was\n"
+                    + _key_block() + "\n- Resume: later\n\n## 2026-01-08 | claude | y | 22222222\n- Outcome: saw "
+                    + _aws_key("5VEQ") + "\n" + tail)
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 0)
+    before = path.read_text()
+    block_lines = _key_block().count("\n") + 1
+    assert ledger.scrub_line_count(before) == block_lines + 1
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=True) == block_lines + 1
+    assert path.read_text() == before
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == block_lines + 1
+    after = path.read_text()
+    assert len(before.splitlines()) - len(after.splitlines()) == block_lines - 1
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=True) == 0
+
+
+def test_scrub_mode_also_scrubs_the_backup_the_dream_pass_left(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    backup = tmp_path / "ledger.md.bak"
+    key = _aws_key("5VEQ")
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: nothing secret\n")
+    backup.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % key)
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    ran = []
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: ran.append(what))
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=True) == 0
+    assert key in backup.read_text() and ran == []
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == 0
+    assert key not in backup.read_text() and "ending 5VEQ" in backup.read_text()
+    assert ran == ["scrub"]
+
+
+def test_dream_leaves_a_backup_without_token_shapes(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    key = _aws_key("5VEQ")
+    content = ledger.LEDGER_HEADER + "\n\n## 2026-09-06 entry\n- Outcome: saw %s\n" % key
+    path.write_text(content)
+    monkeypatch.setattr(ledger, "run_claude", lambda *a, **k: (content, None))
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "ledger.log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 0)
+    ledger.mode_dream({"LEDGER_FILE": str(path), "MODEL": "claude-sonnet-5-5"}, dry_run=False)
+    backup = (tmp_path / "ledger.md.bak").read_text()
+    assert key not in path.read_text() and key not in backup
+    assert backup == ledger.scrub_secrets(content)
+
+
+def test_a_ledger_write_keeps_the_mode_of_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.md"
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % _aws_key("5VEQ"))
+    os.chmod(path, 0o640)
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 0)
+    assert ledger.mode_scrub({"LEDGER_FILE": str(path)}, dry_run=False) == 1
+    assert os.stat(path).st_mode & 0o777 == 0o640
+    ledger.append_entry({"LEDGER_FILE": str(path)}, "## 2026-01-02 | claude | new | 22222222\n- Outcome: ok")
+    assert os.stat(path).st_mode & 0o777 == 0o640 and "22222222" in path.read_text()
+
+
+def _run_main(monkeypatch, tmp_path, ledger_path, *argv):
+    monkeypatch.setenv("LEDGER_FILE", str(ledger_path))
+    monkeypatch.delenv("POST_SWEEP_CMD", raising=False)
+    monkeypatch.setattr(ledger, "ENV_FILE", str(tmp_path / "no-env-file"))
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "LOCK_DIR", str(tmp_path / "lock"))
+    monkeypatch.setattr(ledger, "SPOOL_FILE", str(tmp_path / "spool"))
+    monkeypatch.setattr(ledger, "_ALERTS_ENABLED", False)
+    monkeypatch.setattr(sys, "argv", ["ledger.py"] + list(argv))
+    with pytest.raises(SystemExit) as exc:
+        ledger.main()
+    return exc.value.code
+
+
+def test_scrub_fails_when_another_run_holds_the_lock(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "ledger.md"
+    key = _aws_key("5VEQ")
+    path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % key)
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    (lock / "pid").write_text(str(os.getpid()))   # a live holder
+    assert _run_main(monkeypatch, tmp_path, path, "--scrub") == 1
+    assert key in path.read_text()                # nothing was changed
+    assert "lock" in capsys.readouterr().err
+    assert lock.is_dir()                          # the other run's lock is left in place
+    # The session hook still steps aside quietly when it meets the lock: the sweep catches up later.
+    monkeypatch.setattr(ledger, "mode_session", lambda cfg, arg, dry_run: pytest.fail("ran without the lock"))
+    assert _run_main(monkeypatch, tmp_path, path, "--session", "abcdef12") == 0

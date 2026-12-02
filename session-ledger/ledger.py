@@ -6,6 +6,7 @@ Modes:
   --session <path|id>     distill one session now (used by the SessionEnd hook)
   --seed [--days N]       catalog all sessions active in the last N days (default 14)
   --dream                 weekly consolidation pass over the ledger file
+  --scrub                 reduce token-shaped strings already in the ledger file
   --dry-run               with any mode: print what would happen, write nothing
 
 Config comes from <config dir>/session-ledger.env (KEY=VALUE), where the
@@ -992,6 +993,310 @@ def resume_command(info):
     return "claude --resume %s" % info["session_id"]
 
 
+# A summary sometimes quotes a credential the session was looking into. The
+# post-sweep command usually commits the ledger, and a secret lint there rejects
+# the whole file, so these shapes are reduced to a type and the last four
+# characters before anything is written. The rules follow that kind of lint on
+# purpose: a 32-hex value next to a credential word is reduced even when it is
+# an ordinary identifier, because the lint would reject it either way.
+# A prefix starts at a word boundary, or right after an escaped line break: in
+# "\\nghp_..." the "n" is a letter, so no boundary is there.
+_EDGE = r"(?:\b|(?<=\\[nrt]))"
+SECRET_SHAPES = [
+    (re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"), "AWS access key"),
+    (re.compile(_EDGE + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(_EDGE + r"AT[ACB]TT[A-Za-z0-9_\-=]{15,}"), "Atlassian token"),
+    (re.compile(_EDGE + r"ATBB[A-Za-z0-9]{15,}"), "Bitbucket app password"),
+    (re.compile(_EDGE + r"xox[bpoas]-[A-Za-z0-9-]{10,}"), "Slack token"),
+    (re.compile(_EDGE + r"sk-ant-[A-Za-z0-9_\-]{16,}"), "Anthropic key"),
+    (re.compile(_EDGE + r"sk-[A-Za-z0-9_\-]{32,}"), "API key"),
+    (re.compile(_EDGE + r"AIza[A-Za-z0-9_\-]{30,}"), "Google API key"),
+    (re.compile(_EDGE + r"cfut_[A-Za-z0-9]{16,}"), "Cloudflare token"),
+]
+KEY_MARKER = "[private key material removed]"
+URL_MARKER = "[credentials removed]"
+# The end of a PEM or armor header. The label before it is read backwards from
+# here, so its length has no bound, and the header's opening hyphens are
+# optional: a summary line that starts with them loses them when the entry is
+# assembled. The footer is read the same way.
+KEY_BEGIN_RE = re.compile(r"PRIVATE KEY(?: BLOCK)?-{5,}")
+KEY_END_RE = re.compile(r"-*END [A-Z0-9 ]{0,100}?PRIVATE KEY(?: BLOCK)?-*")
+KEY_LABEL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+# Between two body lines: white space, an escaped line break, a Markdown quote mark.
+KEY_GAP_RE = re.compile(r"(?:\s|\\+[nrt]|>)+")
+KEY_RUN_RE = re.compile(r"(?:[A-Za-z0-9+/=]|\\/)+")  # "\/" is how JSON may write a slash
+# A header line inside the block ("Proc-Type: 4,ENCRYPTED", "Version: GnuPG v2"):
+# its words run to the end of the line, or to the first body line or the footer
+# when the lines were joined into one. Both counts are capped so that a block
+# is read in a bounded number of steps.
+KEY_ATTR_RE = re.compile(r"(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):")
+KEY_BLANK_RE = re.compile(r"[ \t]*")
+KEY_WORD_RE = re.compile(r"\S+")
+KEY_WORD_ESCAPED_RE = re.compile(r"(?:(?!\\+[nrt])\S)+")  # in a block whose line breaks are written "\\n"
+KEY_ATTR_LINES = 8
+KEY_ATTR_WORDS = 40
+# With no footer after it, a run counts as a body line only when it looks like
+# one: 20 characters or more, an upper-case letter and a digit or "+" among
+# them, not all hex (a commit hash), and not running on into a path or a name
+# (".", "_" or "-" and then a letter or digit). A full 64-character line of key
+# material fails that about once in 170,000.
+KEY_LINE_MIN = 20
+KEY_UPPER_RE = re.compile(r"[A-Z]")
+KEY_DIGIT_RE = re.compile(r"[0-9+]")
+KEY_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
+KEY_NAME_RE = re.compile(r"[._\-][A-Za-z0-9]")
+URL_START_RE = re.compile(r"(?<=[A-Za-z0-9]):(?:\\?/){2}")  # "://", or ":\/\/" as JSON may write it
+URL_AUTH_END_RE = re.compile(r"[/?#]")
+# host, host:port, [v6] or [v6]:port. A closing bracket or quote mark after the
+# port ends the URL in running text ("(https://host:8443),").
+URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::0*[0-9]{0,5})?(?:(?<=[0-9\]])[)\]}>\"'`].*)?")
+# The same user:password@ in a URL that is a query value, percent-encoded once.
+URL_ENCODED_RE = re.compile(r"(?i)(%3A%2F%2F)((?:(?!%2F|%3F|%23|%40)[^\s/?#&@\\])*)(?=%40)")
+URL_ENCODED_PAIR_RE = re.compile(r"(?i)(?:%3A|:).")
+SPACE_RE = re.compile(r"\s")
+# A 32-hex value, and a credential word with at most 40 characters after it.
+# The word starts where a name part starts: after anything but a letter or a
+# digit ("API_TOKEN", "x-api-key"), or at a capital inside a name ("accessToken").
+# "tiktoken" does not hold one.
+HEX_VALUE_RE = re.compile(r"(?i)(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])")
+HEX_WORD_RE = re.compile(
+    r"(?:(?<![0-9A-Za-z])(?i:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)"
+    r"|(?<=[0-9a-z])(?:Auth[_ -]?[Tt]oken|Token|Secret|Password|Passwd|Api[_ -]?[Kk]ey))"
+    r"\b[^\n]{0,40}\Z")
+HEX_REACH = 51  # the character before the longest credential word, the word, and the 40 characters
+HEX_MARKER = "[32-hex secret ending %s]"
+# What stands for the marker while the URL, key and token rules run: it holds
+# no space, so a URL around it is still read as one URL.
+HEX_HOLD = "\x01%s\x02"
+HEX_HOLD_RE = re.compile("\x01([0-9A-Fa-f]{4})\x02")
+
+
+def _scrub_urls(text):
+    """Remove user:password@ from every URL; write an "@" that is not one as "%40".
+
+    Each "://" is read the way RFC 3986 reads it: the authority runs to the
+    first "/", "?" or "#", and what precedes its last "@" is the user and
+    password. When no password is found there and the text after the host's
+    colon is not a port number, that text is a password holding one of those
+    three characters, and it runs to the next "@" (except in an ssh URL, where
+    it is a path). Anything else has no credentials. A later "@" in such a URL
+    is path or query text; in an http or https URL it is written "%40" when a
+    colon precedes the first slash, because a lint reads host:port/path@ as
+    user:password@. Every lookup only moves forward, so a long run without a
+    space costs one pass.
+    """
+    out, done = [], 0          # text[:done] is in out
+    gone = 0                   # where the credentials removed last stop
+    run_end = -1               # where the run of non-space characters being read stops
+    at_sign = -1               # the next "@" in that run, or run_end when it has none
+    plain_from = plain_to = 0  # an "@" in text[plain_from:plain_to] is path or query text
+
+    def copy(upto):
+        nonlocal done
+        lo, hi = max(done, plain_from), min(upto, plain_to)
+        if lo < hi:
+            out.extend((text[done:lo], text[lo:hi].replace("@", "%40"), text[hi:upto]))
+        else:
+            out.append(text[done:upto])
+        done = upto
+
+    for found in URL_START_RE.finditer(text):
+        start = found.end()
+        if found.start() < gone:
+            continue  # inside credentials that are already removed
+        if start > run_end:
+            space = SPACE_RE.search(text, start)
+            run_end = space.start() if space else len(text)
+        stop = URL_AUTH_END_RE.search(text, start, run_end)
+        auth_end = stop.start() if stop else run_end
+        if stop and stop.group() == "/" and auth_end > start and text[auth_end - 1] == "\\":
+            auth_end -= 1  # the backslash of a JSON "\/"
+        if at_sign < start:
+            at_sign = text.find("@", start, run_end)
+            if at_sign < 0:
+                at_sign = run_end
+        host = start
+        if at_sign < auth_end:
+            split = text.rfind("@", start, auth_end)
+            if 0 <= text.find(":", start, split) < split - 1:
+                copy(start)
+                out.append(URL_MARKER)
+                done = gone = split
+                plain_to = 0  # the marker holds a space, which ends the shape for every URL before it
+                continue
+            host = split + 1  # a user name alone
+            at_sign = text.find("@", auth_end, run_end)
+            if at_sign < 0:
+                at_sign = run_end
+        if at_sign == run_end:
+            continue  # no "@" after the host, so nothing here reads as credentials
+        scheme = text[max(0, found.start() - 5):found.start()]
+        if not URL_HOST_RE.fullmatch(text, host, auth_end) and not scheme.lower().endswith("ssh"):
+            # An ssh URL is often written scp-style ("ssh://git@host:org/repo.git@v1"), so
+            # there the text after the colon is a path. Its password, when it has one, sits
+            # before the "@" of the authority and is already removed above.
+            copy(start)
+            out.append(URL_MARKER)
+            done = gone = at_sign
+            plain_to = 0
+            continue
+        if plain_to == run_end or found.group() != "://":
+            continue
+        if not scheme.endswith(("http", "https")):
+            continue  # the lint reads only http and https, in lower case; any other URL keeps its "@"
+        slash = text.find("/", start, run_end)
+        if text.find(":", start, run_end if slash < 0 else slash) >= 0:
+            copy(auth_end)
+            plain_from, plain_to = auth_end, run_end
+    copy(len(text))
+    return URL_ENCODED_RE.sub(
+        lambda m: m.group(1) + URL_MARKER if URL_ENCODED_PAIR_RE.search(m.group(2)) else m.group(0),
+        "".join(out))
+
+
+def _is_key_line(text, start, end):
+    return bool(end - start >= KEY_LINE_MIN and not KEY_NAME_RE.match(text, end)
+                and KEY_UPPER_RE.search(text, start, end) and KEY_DIGIT_RE.search(text, start, end)
+                and not KEY_HEX_RE.fullmatch(text, start, end))
+
+
+def _key_attr_end(text, pos, word_re):
+    """Where the header line whose name ends at pos stops."""
+    for _ in range(KEY_ATTR_WORDS):
+        here = KEY_BLANK_RE.match(text, pos).end()
+        word = word_re.match(text, here)
+        if not word or KEY_END_RE.match(text, here):
+            break
+        run = KEY_RUN_RE.match(text, here)
+        if run and run.end() >= word.end() and _is_key_line(text, here, run.end()):
+            break  # the first body line, when the lines were joined into one
+        pos = word.end()
+    return pos
+
+
+def _key_block_end(text, pos):
+    """Where the private key block whose header ends at pos stops.
+
+    With a footer the block is everything up to it, whatever the width of the
+    lines. Without one it ends after the last of the runs that look like body
+    lines, read up to the first run that does not.
+    """
+    end, body, top = pos, True, KEY_ATTR_LINES  # top: header lines that may still follow
+    # "C:\\keys" in a header line is a path, unless this block writes its line breaks as "\\n".
+    word_re = KEY_WORD_ESCAPED_RE if text.startswith("\\", pos) else KEY_WORD_RE
+    while True:
+        gap = KEY_GAP_RE.match(text, pos)
+        here = gap.end() if gap else pos
+        foot = KEY_END_RE.match(text, here)
+        if foot:
+            return foot.end()
+        item = KEY_ATTR_RE.match(text, here) if top else None
+        if item:
+            pos = _key_attr_end(text, item.end(), word_re)
+            top -= 1
+            continue
+        item = KEY_RUN_RE.match(text, here)
+        if not item:
+            return end
+        top = 0
+        pos = item.end()
+        body = body and _is_key_line(text, here, pos)
+        if body:
+            end = pos
+
+
+def _key_spans(text):
+    """(start, end) of each private key block in text: header, body and footer."""
+    spans, floor, pos = [], 0, 0
+    while True:
+        tail = KEY_BEGIN_RE.search(text, pos)
+        if not tail:
+            return spans
+        pos = tail.end()
+        label = tail.start()
+        while label > floor and text[label - 1] in KEY_LABEL:
+            label -= 1
+        start = text.find("BEGIN ", label, tail.start())
+        if start < 0:
+            continue
+        while start > floor and text[start - 1] == "-":
+            start -= 1
+        floor = pos = _key_block_end(text, pos)
+        spans.append((start, floor))
+
+
+def _scrub_hex(text, written=HEX_MARKER):
+    """Reduce each 32-hex value that follows a credential word on its line.
+
+    One pass, left to right: the marker written for a value names the kind of
+    value, so the next one ("old -> new") is next to a credential word too.
+    The distance is always measured with the marker, also when a placeholder
+    is written in its place.
+    """
+    out, done, seen = [], 0, ""  # seen: the last characters, as the reader will see them
+    for value in HEX_VALUE_RE.finditer(text):
+        seen = (seen + text[max(done, value.start() - HEX_REACH):value.start()])[-HEX_REACH:]
+        piece = shown = value.group()
+        if HEX_WORD_RE.search(seen):
+            piece, shown = written % piece[-4:], HEX_MARKER % piece[-4:]
+        out += [text[done:value.start()], piece]
+        seen = (seen + shown)[-HEX_REACH:]
+        done = value.end()
+    return "".join(out) + text[done:]
+
+
+def _scrub(text, keep_lines=False):
+    # The hex rule measures a distance, and every marker changes distances. So it
+    # runs here, on the text as the lint would measure it, and again at the end.
+    # Text that already holds the placeholder's characters gets only the last pass.
+    hold = "\x01" not in text and "\x02" not in text
+    if hold:
+        text = _scrub_hex(text, HEX_HOLD)
+    # URLs before the token shapes: a token used as the user name goes with the whole
+    # pair, and the marker a later rule would leave must not hide the password from this one.
+    text = _scrub_urls(text)
+    parts, done = [], 0
+    for start, end in _key_spans(text):
+        parts += [text[done:start], KEY_MARKER]
+        if keep_lines:
+            # One line per line of the block, none of them equal to the line it stands for.
+            parts.append("\n\0" * text.count("\n", start, end))
+        done = end
+    text = "".join(parts) + text[done:]
+    for pattern, label in SECRET_SHAPES:
+        text = pattern.sub(lambda m, label=label: "[%s ending %s]" % (label, m.group(0)[-4:]), text)
+    if hold:
+        text = HEX_HOLD_RE.sub(lambda m: HEX_MARKER % m.group(1), text)
+    return _scrub_hex(text)
+
+
+def scrub_secrets(text):
+    """Reduce token-shaped strings to their type and last four characters."""
+    return _scrub(text)
+
+
+def scrub_line_count(text):
+    """How many lines of text a scrub changes or removes.
+
+    Only a private key block spans lines, so the comparison runs against a
+    scrub that keeps one line for each line of a removed block.
+    """
+    kept = _scrub(text, keep_lines=True).split("\n")
+    return sum(1 for old, new in zip(text.split("\n"), kept) if old != new)
+
+
+def write_ledger(ledger, body):
+    ledger = os.path.realpath(ledger)  # write through a symlink, never replace it
+    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    if os.path.exists(ledger):
+        shutil.copymode(ledger, tmp)  # the temporary file is private; the ledger may be shared
+    os.replace(tmp, ledger)
+
+
 def append_entry(cfg, entry):
     ledger = cfg["LEDGER_FILE"]
     if os.path.isfile(ledger):
@@ -1008,12 +1313,7 @@ def append_entry(cfg, entry):
             insert_at = i + 1
             break
     new_lines = lines[:insert_at] + ["", entry.rstrip()] + lines[insert_at:]
-    body = "\n".join(new_lines).rstrip() + "\n"
-    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(body)
-    os.replace(tmp, ledger)
+    write_ledger(ledger, scrub_secrets("\n".join(new_lines).rstrip() + "\n"))
 
 
 def has_new_activity(path, sid, state, min_new_prompts):
@@ -1096,10 +1396,14 @@ POST_SWEEP_TIMEOUT_SECONDS = 300
 
 
 def run_post_sweep(cfg, what):
-    """Run POST_SWEEP_CMD, if configured, after the ledger changed. Never raises."""
+    """Run POST_SWEEP_CMD, if configured, after the ledger changed. Never raises.
+
+    Returns the command's exit code, 0 when none is configured and 1 when it
+    could not run or timed out.
+    """
     cmd = (cfg.get("POST_SWEEP_CMD") or "").strip()
     if not cmd:
-        return
+        return 0
     try:
         proc = subprocess.run(
             cmd, shell=True, capture_output=True, text=True,
@@ -1107,13 +1411,14 @@ def run_post_sweep(cfg, what):
         )
     except subprocess.TimeoutExpired:
         log("post-sweep command timed out after %ds (%s)" % (POST_SWEEP_TIMEOUT_SECONDS, what))
-        return
+        return 1
     except OSError as exc:
         log("post-sweep command could not run (%s): %s" % (what, exc))
-        return
+        return 1
     tail = (proc.stdout + proc.stderr).strip().splitlines()
     log("post-sweep command exit %d after %s%s"
         % (proc.returncode, what, (": " + tail[-1][:200]) if tail else ""))
+    return proc.returncode
 
 
 # --- modes ---------------------------------------------------------------
@@ -1232,14 +1537,50 @@ def mode_dream(cfg, dry_run):
         log("dream output dropped %d entr%s (%s); restored verbatim at the bottom of the ledger"
             % (len(lost), "y" if len(lost) == 1 else "ies", short))
     shutil.copy2(ledger, ledger + ".bak")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ledger)), prefix=".ledger.")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(out.rstrip() + "\n")
-    os.replace(tmp, ledger)
+    if scrub_secrets(content) != content:
+        # The backup sits next to the ledger and is usually published with it.
+        write_ledger(ledger + ".bak", scrub_secrets(content))
+    write_ledger(ledger, scrub_secrets(out.rstrip() + "\n"))
     log("dream rewrote %s (backup at %s.bak)" % (ledger, ledger))
     run_post_sweep(cfg, "dream")
     print("dream: ledger consolidated, backup at %s.bak" % ledger)
     print("review the '## Promote to memory' section at the top of the ledger")
+
+
+def mode_scrub(cfg, dry_run):
+    """Reduce token shapes already in the ledger, then run the post-sweep command.
+
+    The backup the dream pass leaves next to the ledger gets the same pass,
+    because it is usually published with the ledger. The post-sweep command
+    runs even when nothing changed, so a publish that failed after an earlier
+    scrub can be retried. Returns the number of ledger lines changed (or that
+    a dry run would change).
+    """
+    ledger = cfg["LEDGER_FILE"]
+    if not os.path.isfile(ledger):
+        print("scrub: no ledger file at %s, nothing to do" % ledger)
+        return 0
+    counts = []
+    for path in (ledger, ledger + ".bak"):
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            content = fh.read()
+        cleaned = scrub_secrets(content)
+        counts.append(scrub_line_count(content))
+        if dry_run:
+            print("scrub dry-run: would change %d line(s) in %s" % (counts[-1], path))
+        elif cleaned != content:
+            write_ledger(path, cleaned)
+            log("scrub changed %d line(s) in %s" % (counts[-1], path))
+    changed = counts[0]
+    if dry_run:
+        return changed
+    print("scrub: changed %d line(s)%s" % (changed, ", and %d in the backup" % counts[1] if counts[1:] and counts[1] else ""))
+    code = run_post_sweep(cfg, "scrub")
+    if code:
+        die("scrub: the post-sweep command exited %d, see %s" % (code, LOG_FILE))
+    return changed
 
 
 def main():
@@ -1249,6 +1590,7 @@ def main():
     group.add_argument("--session", metavar="TRANSCRIPT_OR_ID")
     group.add_argument("--seed", action="store_true")
     group.add_argument("--dream", action="store_true")
+    group.add_argument("--scrub", action="store_true")
     ap.add_argument("--days", type=int, default=14, help="window for --seed (default 14)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -1264,6 +1606,10 @@ def main():
     else:
         locked = acquire_lock()
     if not locked:
+        if args.scrub:
+            # A scrub is asked for by hand; stepping aside quietly would read as a clean ledger.
+            die("scrub: another run holds the lock (%s), so nothing was changed; "
+                "run it again when that run has ended" % LOCK_DIR)
         # another instance (hook vs cron) is running; exit quietly
         sys.exit(0)
     clean = False
@@ -1276,6 +1622,8 @@ def main():
             mode_seed(cfg, args.days, args.dry_run)
         elif args.dream:
             mode_dream(cfg, args.dry_run)
+        elif args.scrub:
+            mode_scrub(cfg, args.dry_run)
         clean = True  # die() and any exception skip this line
     finally:
         if not args.dry_run:

@@ -131,8 +131,44 @@ python3 ledger.py --sweep              # distill sessions with new activity
 python3 ledger.py --session <path|id>  # distill one session (hook uses this)
 python3 ledger.py --seed --days 14     # backfill recent sessions
 python3 ledger.py --dream              # weekly consolidation
+python3 ledger.py --scrub              # reduce token shapes already in the ledger
 python3 ledger.py --sweep --dry-run    # any mode: print, write nothing
 ```
+
+Every write reduces token-shaped strings (cloud access keys, GitHub, Slack,
+Atlassian and API tokens, private key blocks, URLs with credentials, 32-hex
+values next to a credential word) to their type and last four characters, so a
+summary that quotes a credential cannot make a secret lint reject the ledger.
+A 32-hex identifier that sits next to a credential word is reduced too, because
+such a lint rejects it either way. A private key block goes whole (header, body
+and footer), also when it is quoted with `>` or its lines were joined into one.
+
+A URL is read the way RFC 3986 splits it. A user and password before the host
+are removed. So is text after the host's colon that is not a port number, up to
+the next `@`: that is a password holding a `/`, `?` or `#` (an `ssh` URL is the
+exception, since `ssh://git@host:org/repo.git@v1` is a path). A URL without a
+password keeps its text, with one exception: in an `http` or `https` URL with a
+colon before its first slash (`host:port`), a later `@` is written `%40`,
+because such a lint reads `host:port/path@` as a user and a password.
+
+Two shapes cannot be told apart from ordinary text and stay as they are. One is
+a password that holds a `/`, `?` or `#` and starts with at most five digits
+followed by one of those characters, a closing bracket or a quote mark: the URL
+then reads as `host:port`. The other is a line of a key block that has no
+footer, when the line is shorter than 20 characters or holds no upper-case
+letter or no digit: nothing tells it from a word or a path.
+
+One shape is removed although it holds no password: two Markdown links side by
+side with nothing between them but punctuation, the first a `host:port` URL
+with no path and the second holding an `@`, read as one URL with a user and a
+password and become a single `[credentials removed]` marker.
+
+`--scrub` applies the same pass to a ledger written before this existed and to
+the `.bak` file the dream pass leaves next to it, then runs the post-sweep
+command whether or not anything changed. It exits non-zero
+when that command fails, and when another run holds the lock (nothing is
+changed then; run it again). With `--dry-run` it prints how many lines it would
+change or remove.
 
 ## How the dream pass works
 
