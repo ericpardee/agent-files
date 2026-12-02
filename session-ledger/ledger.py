@@ -1013,42 +1013,61 @@ SECRET_SHAPES = [
 ]
 KEY_MARKER = "[private key material removed]"
 URL_MARKER = "[credentials removed]"
-# A PEM header. Its opening hyphens are optional: a summary line that starts
-# with them loses them when the entry is assembled. The footer is read the same way.
-KEY_BEGIN_RE = re.compile(r"BEGIN [A-Z0-9 ]{0,100}?PRIVATE KEY(?: BLOCK)?-{5,}")
+# The end of a PEM or armor header. The label before it is read backwards from
+# here, so its length has no bound, and the header's opening hyphens are
+# optional: a summary line that starts with them loses them when the entry is
+# assembled. The footer is read the same way.
+KEY_BEGIN_RE = re.compile(r"PRIVATE KEY(?: BLOCK)?-{5,}")
 KEY_END_RE = re.compile(r"-*END [A-Z0-9 ]{0,100}?PRIVATE KEY(?: BLOCK)?-*")
+KEY_LABEL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
 # Between two body lines: white space, an escaped line break, a Markdown quote mark.
 KEY_GAP_RE = re.compile(r"(?:\s|\\+[nrt]|>)+")
 KEY_RUN_RE = re.compile(r"(?:[A-Za-z0-9+/=]|\\/)+")  # "\/" is how JSON may write a slash
+# A header line inside the block ("Proc-Type: 4,ENCRYPTED", "Version: GnuPG v2"):
+# its words run to the end of the line, or to the first body line or the footer
+# when the lines were joined into one.
+KEY_ATTR_RE = re.compile(
+    r"(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):"
+    r"(?:[ \t]*(?!-*END )(?![A-Za-z0-9+/=]{20})[^\s\\]+)?"
+    r"(?:[ \t]+(?!-*END )(?![A-Za-z0-9+/=]{20})[^\s\\]+){0,40}")
+# With no footer after it, a run counts as a body line only when it looks like
+# one: 20 characters or more, an upper-case letter and a digit or "+" among
+# them, not all hex (a commit hash), and not running on into a path or a name
+# (".", "_" or "-" and then a letter or digit). A full 64-character line of key
+# material fails that about once in 170,000.
+KEY_LINE_MIN = 20
+KEY_UPPER_RE = re.compile(r"[A-Z]")
+KEY_DIGIT_RE = re.compile(r"[0-9+]")
 KEY_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
-KEY_ATTR_RE = re.compile(r"(?:Proc-Type|DEK-Info): ?[A-Za-z0-9,\-]{1,80}")
-KEY_LINE_MIN = 20  # a shorter run is a word, or the last line of a body
-KEY_TAIL_RUNS = 4  # short runs read past when looking for the footer
+KEY_NAME_RE = re.compile(r"[._\-][A-Za-z0-9]")
 URL_START_RE = re.compile(r"(?<=[A-Za-z0-9]):(?:\\?/){2}")  # "://", or ":\/\/" as JSON may write it
-URL_AUTH_END_RE = re.compile(r"[/?#\"'`<>\\]")
-URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::[0-9]{0,5})?")
+URL_AUTH_END_RE = re.compile(r"[/?#]")
+# host, host:port, [v6] or [v6]:port. A closing bracket or quote mark after the
+# port ends the URL in running text ("(https://host:8443),").
+URL_HOST_RE = re.compile(r"(?:\[[^\]]*\]|[^:]*)(?::[0-9]{0,5})?(?:(?<=[0-9\]])[)\]}>\"'`].*)?")
 # The same user:password@ in a URL that is a query value, percent-encoded once.
 URL_ENCODED_RE = re.compile(r"(?i)(%3A%2F%2F)((?:(?!%2F|%3F|%23|%40)[^\s/?#&@\"'`<>\\])*)(?=%40)")
 URL_ENCODED_PAIR_RE = re.compile(r"(?i)(?:%3A|:).")
 SPACE_RE = re.compile(r"\s")
-HEX_SECRET_RE = re.compile(
-    r"(?i)((?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}?)"
-    r"(?<![0-9A-Za-z])[0-9a-f]{28}([0-9a-f]{4})(?![0-9A-Za-z])")
-SCRUB_PASSES = 50
+# A 32-hex value, and a credential word with at most 40 characters after it.
+HEX_VALUE_RE = re.compile(r"(?i)(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])")
+HEX_WORD_RE = re.compile(r"(?i)(?:auth[_ -]?token|token|secret|password|passwd|api[_ -]?key)\b[^\n]{0,40}\Z")
+HEX_REACH = 50  # the longest credential word plus the 40 characters
 
 
 def _scrub_urls(text):
     """Remove user:password@ from every URL; write an "@" that is not one as "%40".
 
     Each "://" is read the way RFC 3986 reads it: the authority runs to the
-    first "/", "?" or "#" (or a quote mark or backslash), and what precedes its
-    last "@" is the user and password. When no password is found there and the
-    text after the host's colon is not a port number, that text is a password
-    holding one of those characters, and it runs to the next "@". Anything else
-    has no credentials. A later "@" in such a URL is path or query text; it is
-    written "%40" when a colon precedes the first slash, because a lint reads
-    host:port/path@ as user:password@. Every lookup only moves forward, so a
-    long run without a space costs one pass.
+    first "/", "?" or "#", and what precedes its last "@" is the user and
+    password. When no password is found there and the text after the host's
+    colon is not a port number, that text is a password holding one of those
+    three characters, and it runs to the next "@" (except in an ssh URL, where
+    it is a path). Anything else has no credentials. A later "@" in such a URL
+    is path or query text; in an http or https URL it is written "%40" when a
+    colon precedes the first slash, because a lint reads host:port/path@ as
+    user:password@. Every lookup only moves forward, so a long run without a
+    space costs one pass.
     """
     out, done = [], 0          # text[:done] is in out
     gone = 0                   # where the credentials removed last stop
@@ -1074,6 +1093,8 @@ def _scrub_urls(text):
             run_end = space.start() if space else len(text)
         stop = URL_AUTH_END_RE.search(text, start, run_end)
         auth_end = stop.start() if stop else run_end
+        if stop and stop.group() == "/" and auth_end > start and text[auth_end - 1] == "\\":
+            auth_end -= 1  # the backslash of a JSON "\/"
         if at_sign < start:
             at_sign = text.find("@", start, run_end)
             if at_sign < 0:
@@ -1093,14 +1114,22 @@ def _scrub_urls(text):
                 at_sign = run_end
         if at_sign == run_end:
             continue  # no "@" after the host, so nothing here reads as credentials
-        if not URL_HOST_RE.fullmatch(text, host, auth_end):
+        scheme = text[max(0, found.start() - 5):found.start()].lower()
+        if not URL_HOST_RE.fullmatch(text, host, auth_end) and not scheme.endswith("ssh"):
+            # An ssh URL is often written scp-style ("ssh://git@host:org/repo.git@v1"), so
+            # there the text after the colon is a path. Its password, when it has one, sits
+            # before the "@" of the authority and is already removed above.
             copy(start)
             out.append(URL_MARKER)
             done = gone = at_sign
             plain_to = 0
             continue
+        if plain_to == run_end or found.group() != "://":
+            continue
+        if not scheme.endswith(("http", "https")):
+            continue  # the lint reads only http and https, so any other URL keeps its "@"
         slash = text.find("/", start, run_end)
-        if plain_to != run_end and text.find(":", start, run_end if slash < 0 else slash) >= 0:
+        if text.find(":", start, run_end if slash < 0 else slash) >= 0:
             copy(auth_end)
             plain_from, plain_to = auth_end, run_end
     copy(len(text))
@@ -1109,58 +1138,76 @@ def _scrub_urls(text):
         "".join(out))
 
 
+def _is_key_line(text, start, end):
+    return bool(end - start >= KEY_LINE_MIN and not KEY_NAME_RE.match(text, end)
+                and KEY_UPPER_RE.search(text, start, end) and KEY_DIGIT_RE.search(text, start, end)
+                and not KEY_HEX_RE.fullmatch(text, start, end))
+
+
 def _key_block_end(text, pos):
-    """Where the private key block whose header ends at pos stops."""
-    end = pos
-    while True:  # header attributes and full body lines
+    """Where the private key block whose header ends at pos stops.
+
+    With a footer the block is everything up to it, whatever the width of the
+    lines. Without one it ends after the last of the runs that look like body
+    lines, read up to the first run that does not.
+    """
+    end, body, top = pos, True, True  # top: still among the header lines
+    while True:
         gap = KEY_GAP_RE.match(text, pos)
         here = gap.end() if gap else pos
         foot = KEY_END_RE.match(text, here)
         if foot:
             return foot.end()
-        item = KEY_ATTR_RE.match(text, here)
+        item = KEY_ATTR_RE.match(text, here) if top else None
+        if item:
+            pos = item.end()
+            continue
+        item = KEY_RUN_RE.match(text, here)
         if not item:
-            item = KEY_RUN_RE.match(text, here)
-            # A commit hash is as long as a body line, but a body line is never all hex.
-            if not item or item.end() - here < KEY_LINE_MIN or KEY_HEX_RE.fullmatch(text, here, item.end()):
-                break
-        pos = end = item.end()
-    # The last body line is shorter. It belongs to the block only when the footer
-    # follows it; with no footer nothing tells it from the next word.
-    for _ in range(KEY_TAIL_RUNS):
-        gap = KEY_GAP_RE.match(text, pos)
-        run = KEY_RUN_RE.match(text, gap.end() if gap else pos)
-        if not run:
-            break
-        pos = run.end()
-        gap = KEY_GAP_RE.match(text, pos)
-        foot = KEY_END_RE.match(text, gap.end() if gap else pos)
-        if foot:
-            return foot.end()
-    return end
+            return end
+        top = False
+        pos = item.end()
+        body = body and _is_key_line(text, here, pos)
+        if body:
+            end = pos
 
 
 def _key_spans(text):
     """(start, end) of each private key block in text: header, body and footer."""
-    spans, floor = [], 0
+    spans, floor, pos = [], 0, 0
     while True:
-        head = KEY_BEGIN_RE.search(text, floor)
-        if not head:
+        tail = KEY_BEGIN_RE.search(text, pos)
+        if not tail:
             return spans
-        start = head.start()
+        pos = tail.end()
+        label = tail.start()
+        while label > floor and text[label - 1] in KEY_LABEL:
+            label -= 1
+        start = text.find("BEGIN ", label, tail.start())
+        if start < 0:
+            continue
         while start > floor and text[start - 1] == "-":
             start -= 1
-        floor = _key_block_end(text, head.end())
+        floor = pos = _key_block_end(text, pos)
         spans.append((start, floor))
 
 
-def _until_stable(pattern, repl, text):
-    for _ in range(SCRUB_PASSES):
-        new = pattern.sub(repl, text)
-        if new == text:
-            break
-        text = new
-    return text
+def _scrub_hex(text):
+    """Reduce each 32-hex value that follows a credential word on its line.
+
+    One pass, left to right: the marker written for a value names the kind of
+    value, so the next one ("old -> new") is next to a credential word too.
+    """
+    out, done, seen = [], 0, ""  # seen: the last characters written
+    for value in HEX_VALUE_RE.finditer(text):
+        seen = (seen + text[max(done, value.start() - HEX_REACH):value.start()])[-HEX_REACH:]
+        piece = value.group()
+        if HEX_WORD_RE.search(seen):
+            piece = "[32-hex secret ending %s]" % piece[-4:]
+        out += [text[done:value.start()], piece]
+        seen = (seen + piece)[-HEX_REACH:]
+        done = value.end()
+    return "".join(out) + text[done:]
 
 
 def _scrub(text, keep_lines=False):
@@ -1177,10 +1224,7 @@ def _scrub(text, keep_lines=False):
     text = "".join(parts) + text[done:]
     for pattern, label in SECRET_SHAPES:
         text = pattern.sub(lambda m, label=label: "[%s ending %s]" % (label, m.group(0)[-4:]), text)
-    # The marker names the kind of value, so a second value after it ("old -> new")
-    # is still next to a credential word on the following pass.
-    return _until_stable(
-        HEX_SECRET_RE, lambda m: "%s[32-hex secret ending %s]" % (m.group(1), m.group(2)), text)
+    return _scrub_hex(text)
 
 
 def scrub_secrets(text):
