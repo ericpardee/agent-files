@@ -15,16 +15,29 @@ def account_badge():
     config dir (CLAUDE_CONFIG_DIR, or ~/.claude for the default install):
         {"label": "work", "email_domain": "example.com", "icon": "🏢"}
     If email_domain is set and the logged-in account doesn't match,
-    the badge shows a WRONG ACCOUNT warning.
+    the badge shows a WRONG ACCOUNT warning. When ANTHROPIC_AUTH_TOKEN is set,
+    or ANTHROPIC_API_KEY is set and was approved in this install, Claude Code
+    uses that credential ahead of the login, and the badge says API KEY.
     """
     MAGENTA, REDBG, DIM, RST = "\033[35m", "\033[41m\033[97m", "\033[2m", "\033[0m"
     cfg = os.environ.get("CLAUDE_CONFIG_DIR")
     cfg_dir = os.path.realpath(os.path.expanduser(cfg)) if cfg else None
     acct_path = os.path.join(cfg_dir, ".claude.json") if cfg_dir else os.path.expanduser("~/.claude.json")
     try:
-        email = (json.load(open(acct_path)).get("oauthAccount") or {}).get("emailAddress", "")
+        acct = json.load(open(acct_path))
     except Exception:
-        email = ""
+        acct = {}
+    if not isinstance(acct, dict):
+        acct = {}
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    responses = acct.get("customApiKeyResponses")
+    approved = responses.get("approved") if isinstance(responses, dict) else None
+    approved = approved if isinstance(approved, list) else []
+    cloud = any(os.environ.get(v) for v in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"))
+    if not cloud and (os.environ.get("ANTHROPIC_AUTH_TOKEN") or (key and key[-20:] in approved)):
+        return f"{REDBG} ⚠ API KEY, not a plan {RST} "
+    oauth = acct.get("oauthAccount")
+    email = (oauth.get("emailAddress") or "") if isinstance(oauth, dict) else ""
     try:
         ident = json.load(open(os.path.join(cfg_dir or os.path.expanduser("~/.claude"), "identity.json")))
     except Exception:
