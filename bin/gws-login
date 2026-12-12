@@ -1,0 +1,9 @@
+#!/bin/sh
+# Sign gws in with every scope the personal setup uses, so no task needs a
+# narrower login later. `gws auth login --scopes` replaces the whole grant,
+# so this list is the complete set, never a partial one. For another Google
+# account, set GOOGLE_WORKSPACE_CLI_CONFIG_DIR to its config directory first.
+# The admin scopes are read-only and answer only for a Workspace admin.
+set -eu
+g=https://www.googleapis.com/auth
+exec gws auth login --scopes "$g/drive,$g/drive.activity.readonly,$g/documents,$g/spreadsheets,$g/presentations,$g/gmail.modify,$g/gmail.settings.basic,$g/calendar,$g/tasks,$g/admin.directory.domain.readonly,$g/admin.directory.user.readonly,$g/admin.directory.group.readonly,$g/admin.reports.audit.readonly"
