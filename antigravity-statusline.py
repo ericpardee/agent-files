@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Antigravity CLI status line, laid out like the Claude Code one in statusline.py:
 account badge, model and effort, mode, directory and branch on line one; context
-bar, cost, elapsed time, quota and background work on line two.
+bar, cost, elapsed time, quota and background work on line two; the conversation
+ID, which `agy --conversation <id>` and `/resume <id>` take, on line three.
 
 Reads the status JSON the Antigravity CLI passes on stdin. Wire it in
 ~/.gemini/antigravity-cli/settings.json:
@@ -135,6 +136,9 @@ def main():
           f"📁 {os.path.basename(directory.rstrip('/')) or directory}{branch_label(data, directory)}")
     print(f"{bar_color}{bar}{RESET} {pct}% | {YELLOW}${cost:.2f}{RESET}{elapsed}"
           f"{quota_label(data)}{background_label(data)}")
+    conversation = data.get("conversation_id") or data.get("session_id") or ""
+    if conversation:
+        print(f"{DIM}{conversation}{RESET}")
 
 
 if __name__ == "__main__":
