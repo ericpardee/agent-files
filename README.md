@@ -56,9 +56,9 @@ Only one step needs discipline: the append at the end of a session that changed 
 - `external-memory/`: the hub pattern with `scaffold.sh`, a lint that runs as a git hook (line caps, secret shapes, blocked vocabulary), and templates for `CLAUDE.md`, `INDEX.md`, `ACCESS.md`, `LOG.md`, and an initiative spoke.
 - `codex/AGENTS-memory-section.md`: the section of Codex's `AGENTS.md` that describes the whole chain and Codex's step in it.
 - `bin/agent-memory-dir`: prints the per-project memory directory both agents share. `bin/claude-title` copies a session's generated title for `/rename`. `bin/slack-drafts` lists and deletes your own Slack drafts, so a revised draft replaces the old one instead of piling up next to it (see `slack-drafts/README.md`).
-- `skills/`: `codex-gate` (cross-model review gate with a fix-or-rebut loop), `codex` (Codex CLI reference), `advanced-prompt-improver`, `deliverable-check`, `codex-web-render`, `freeing-disk-space`.
+- `skills/`: `codex-gate` (cross-model review gate with a fix-or-rebut loop), `gemini-gate` (the same gate with Gemini through OpenCode's read-only agent), `codex` (Codex CLI reference), `advanced-prompt-improver`, `deliverable-check`, `codex-web-render`, `freeing-disk-space`.
 - `statusline.py`: two-line status bar with an account badge that flags a wrong-account session.
-- `settings.json`: the personal Claude Code settings that wire the hook, the status line, and plugins. On the machine that owns this repo it is the live file (`~/.claude/settings.json` is a symlink to it); the pre-commit guard is what makes that safe.
+- `settings.json`: a starting point for `~/.claude/settings.json` that wires the hook and the status line, prompts before a message is sent, and keeps `~/.ssh/id_*` and the AWS credentials file unread (add your other keys by name). Copy it; the live file holds private settings and stays out of this repository.
 - `CLAUDE.md`, `AGENTS.md`: the standing rules as installed.
 
 ## Adopt it
@@ -83,8 +83,8 @@ Then point your global `CLAUDE.md` and `AGENTS.md` at the hub with the snippet i
 
 ## What stays private on purpose
 
-The hubs, the ledgers, the per-project memory directories, and any candid notes about people never appear in this repository. A pre-commit guard (`hooks/`, enabled with `git config core.hooksPath hooks`) refuses any commit carrying a token shape, an absolute home path, or a word from `hooks/blocked-words.txt`, so nothing private can arrive here by accident. What you see here is the shape of the system; the content is the point of keeping it.
+The hubs, the ledgers, the per-project memory directories, and any candid notes about people never appear in this repository. A pre-commit guard (`hooks/`, enabled with `git config core.hooksPath hooks`) refuses any commit carrying a token shape, an absolute home path, or a word from `hooks/blocked-words.txt` or the untracked `hooks/blocked-words.local.txt`. It also refuses to run without that local list, and refuses a commit whose author is not the address in `git config guard.authorEmail`. It is a net and no substitute for reading the diff. What you see here is the shape of the system; the content is the point of keeping it.
 
 ## Links
 
-- [Claude Code Local Docs](https://github.com/ericbuess/claude-code-docs), the `PreToolUse` hook in `settings.json`
+- [Claude Code Local Docs](https://github.com/ericbuess/claude-code-docs), a local mirror of the official docs

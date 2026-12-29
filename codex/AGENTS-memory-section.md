@@ -14,7 +14,8 @@ The chain, in order:
 2. **Standing rules files.** `<config home>/rules/*.md`, which Claude Code
    loads every session, are symlinks into the hub's `claude/rules/` directory,
    so both agents share one set of conventions. Read them at session start.
-   Durable corrections go there; durable facts go in the hub (layer 3).
+   That file takes only what most sessions need; any other correction goes to the
+   hub page or skill that owns the work, and durable facts go in the hub (layer 3).
    Per-project memory (`<config home>/projects/<key>/memory/`, found with
    `agent-memory-dir`) is optional in this pattern; when the standing
    instructions say it is off, do not read or write it.
