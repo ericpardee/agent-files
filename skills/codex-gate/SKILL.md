@@ -134,6 +134,8 @@ and `--commit` flags.
 # Build the prompt: contract, then the scope, then the file list. It lives outside the repository, so the
 # untracked-file list below never names the gate's own files.
 GATE=<gate folder>
+MODEL=$("<this skill's base directory>/codex-latest-astra") || exit 1
+cd <the repository, or for a pull request the worktree "$GATE/pr<N>"> || exit 1
 [ -s "$GATE/contract.txt" ] || { echo "write the contract to $GATE/contract.txt first" >&2; exit 1; }
 {
   cat "$GATE/contract.txt"
@@ -243,8 +245,8 @@ gate, with a push between them.
 
 ## Step 5: Emit the gate ledger
 
-Local scopes: write `codex-gate-report.md` to the working directory (markdownlint-clean,
-no em dashes). Never stage or commit it.
+Local scopes: write `codex-gate-report.md` to the gate folder, never into the repository, and
+print its path (markdownlint-clean, no em dashes).
 
 PR scope: write or append the same content to
 `~/.local/state/codex-gate/<owner>-<repo>/pr-<N>.md`, outside every repository,
@@ -278,7 +280,7 @@ One of:
 
 Then, in PR mode, post to the PR:
 
-- **review-only**: one review, `gh pr review "$N" --comment --body-file review.md`.
+- **review-only**: one review, `gh pr review "$N" --comment --body-file "<gate folder>/review.md"`.
   The body lists only CONFIRMED findings, one bullet each: `file:line`, the claim,
   and the evidence in your words (never the reviewer's raw output, never a rebutted
   item, never the word "Codex" as an authority; the gate is the reviewer). End with

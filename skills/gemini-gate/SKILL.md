@@ -100,13 +100,13 @@ ME=$(gh api user -q .login)
 
 ```bash
 git fetch origin "pull/$N/head" "$BASE"
-WT="$(mktemp -d)/pr$N"
+WT=<gate folder>/pr<N>   # written out in full in every later command
 git worktree add --detach "$WT" FETCH_HEAD
 git -C "$WT" diff --stat "origin/$BASE...HEAD"   # must be non-empty
 ```
 
 Stay in the main checkout and address the worktree with `git -C "$WT"` and the runner's
-`--cwd "$WT"`. Every stop after this point, including an empty diff, the round cap and a
+`--cwd "$WT"`, where `$WT` below always stands for that written-out path. Every stop after this point, including an empty diff, the round cap and a
 runner failure, ends with `git worktree remove --force "$WT"`; a worktree left behind
 blocks the next run and keeps untrusted code on disk.
 
@@ -261,8 +261,8 @@ gate, with a push between them.
 
 ## Step 5: Emit the gate ledger
 
-Local scopes: write `gemini-gate-report.md` to the working directory (markdownlint-clean,
-no em dashes). Never stage or commit it.
+Local scopes: write `gemini-gate-report.md` to the gate folder, never into the repository, and
+print its path (markdownlint-clean, no em dashes).
 
 PR scope: write or append the same content to
 `~/.local/state/gemini-gate/<owner>-<repo>/pr-<N>.md`, outside every repository,
@@ -296,7 +296,7 @@ One of:
 
 Then, in PR mode, post to the PR:
 
-- **review-only**: one review, `gh pr review "$N" --comment --body-file review.md`.
+- **review-only**: one review, `gh pr review "$N" --comment --body-file "<gate folder>/review.md"`.
   The body lists only CONFIRMED findings, one bullet each: `file:line`, the claim,
   and the evidence in your words (never the reviewer's raw output, never a rebutted
   item, never the word "Gemini" as an authority; the gate is the reviewer). End with

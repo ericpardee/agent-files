@@ -92,7 +92,7 @@ def allowed_email(findings):
     return want
 
 
-def pushed(findings):
+def pushed(findings, remote_name):
     """Every commit a push would publish, from the ref lines git gives a pre-push hook on stdin."""
     want = allowed_email(findings)
     commits = []
@@ -101,9 +101,13 @@ def pushed(findings):
         if local == NONE:
             continue
         known = remote != NONE and subprocess.run(["git", "cat-file", "-e", remote], cwd=ROOT, capture_output=True).returncode == 0
-        commits += git("rev-list", local, *([f"^{remote}"] if known else ["--not", "--remotes"])).split()
-        if ref.startswith("refs/tags/"):
-            scan(f"tag {ref[10:]}", git("cat-file", "-p", local) if git("cat-file", "-t", local).strip() == "tag" else ref, findings)
+        commits += git("rev-list", local, *([f"^{remote}"] if known else ["--not", f"--remotes={remote_name}"])).split()
+        scan("pushed name", ref, findings)
+        if git("cat-file", "-t", local).strip() == "tag":
+            tag = git("cat-file", "-p", local)
+            scan(ref, tag, findings)
+            if want and f"<{want}>" not in tag.split("\n\n", 1)[0]:
+                findings.append(f"{ref}: tagger is not {want}")
     for c in dict.fromkeys(commits):
         short = c[:9]
         author, committer, body = git("show", "-s", "--format=%ae%x00%ce%x00%B", c).split("\0", 2)
@@ -111,13 +115,18 @@ def pushed(findings):
             if want and got != want:
                 findings.append(f"{short}: {who} is not {want}")
         scan(f"{short} message", body, findings)
-        rel = None
-        for line in git("show", "--format=", "--no-ext-diff", "--no-color", "--text", "-m", "-U0", c).splitlines():
-            if line.startswith("+++ "):
-                rel = line[6:] if line.startswith("+++ b/") else None
-                if rel:
-                    scan(f"{short} file name", rel, findings)
-            elif line.startswith("+") and rel and rel not in EXEMPT:
+        for rel in git("diff-tree", "--root", "-r", "-m", "--no-commit-id", "--name-only", "--no-renames", "-z", c).split("\0"):
+            scan(f"{short} file name", rel, findings)
+        rel, header = None, False
+        for line in git("-c", "core.quotePath=false", "show", "--format=", "--no-ext-diff", "--no-color", "--text", "--no-renames",
+                        "--src-prefix=a/", "--dst-prefix=b/", "-m", "-U0", c).splitlines():
+            if line.startswith("diff --git "):
+                rel, header = None, True
+            elif header and line.startswith("+++ "):
+                rel = None if line == "+++ /dev/null" else line[6:].rstrip("\t")
+            elif line.startswith("@@ "):
+                header = False
+            elif not header and line.startswith("+") and rel not in EXEMPT:
                 scan(f"{short} {rel}", line[1:], findings)
 
 
@@ -138,8 +147,8 @@ def main():
         findings.append("hooks/blocked-words.local.txt is missing: without the private word list this guard cannot do its job")
     if len(sys.argv) == 3 and sys.argv[1] == "--message":
         scan("commit message", open(sys.argv[2], encoding="utf-8", errors="replace").read(), findings)
-    elif sys.argv[1:] == ["--push"]:
-        pushed(findings)
+    elif sys.argv[1:2] == ["--push"]:
+        pushed(findings, sys.argv[2] if len(sys.argv) > 2 else "origin")
     else:
         if len(sys.argv) == 1:
             identity(findings)

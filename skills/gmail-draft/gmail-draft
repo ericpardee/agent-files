@@ -13,7 +13,7 @@ since this tool last wrote it (an edit there, or an open compose window whose ne
 save would undo the change); merge into the current text, or pass --force.
 
 Usage:
-  gmail-draft --body FILE --to ADDR [--cc ADDR] [--subject S] [--from ALIAS] [--reply-to MESSAGE_ID] [--update DRAFT_ID] [--force]
+  gmail-draft --body FILE --to ADDR [--cc ADDR] [--bcc ADDR] [--subject S] [--from ALIAS] [--reply-to MESSAGE_ID] [--update DRAFT_ID] [--force]
 
 --reply-to threads the draft under that message (In-Reply-To, References,
 threadId, "Re:" subject). --update DRAFT_ID replaces that draft in place, so its
@@ -145,7 +145,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--body", required=True)
     ap.add_argument("--to", required=True)
-    ap.add_argument("--cc")
+    ap.add_argument("--cc", help="with --update, an empty value removes the copies the draft has")
+    ap.add_argument("--bcc", help="the same, for blind copies")
     ap.add_argument("--from", dest="from_addr", help="send-as alias to put in the From header")
     ap.add_argument("--subject")
     ap.add_argument("--reply-to", dest="reply_to")
@@ -174,7 +175,7 @@ def main():
     keep = (lambda name: str(before[name]) if before and before[name] else None)
     msg = EmailMessage(policy=SMTP)
     msg["To"] = a.to
-    for name, value in (("From", a.from_addr or keep("From")), ("Cc", a.cc or keep("Cc")), ("Bcc", keep("Bcc"))):
+    for name, value in (("From", a.from_addr or keep("From")), ("Cc", keep("Cc") if a.cc is None else a.cc), ("Bcc", keep("Bcc") if a.bcc is None else a.bcc)):
         if value:
             msg[name] = value
     thread_id = None
@@ -206,6 +207,16 @@ def main():
     msg.set_content(plain(lines))
     msg.add_alternative(to_html(lines), subtype="html")
     kept = attached(before) if before else []
+    if before:
+        os.makedirs(CACHE, exist_ok=True)
+        saved = os.path.join(CACHE, a.update + ".before.eml")
+        with open(saved, "wb") as f:
+            f.write(before.as_bytes())
+        parts = [p for p in before.walk() if not p.is_multipart() and p.get_content_type() not in ("text/plain", "text/html")]
+        loose = [p for p in before.walk() if p.get_filename() and p not in list(before.iter_attachments())
+                 and not any(p in list(x.walk()) for x in before.iter_attachments())]
+        if loose or (parts and not kept):
+            sys.exit(f"refusing to update: the draft carries files this tool would lose ({len(loose) or len(parts)}). Edit it in Gmail.")
     if kept:
         msg.make_mixed()
         for part in before.iter_attachments():  # the original parts, so names, types and encodings stay as they were
@@ -237,9 +248,11 @@ def main():
         sys.exit(f"draft {res['id']} was written, but Gmail now holds something else: an open window may have saved over it")
     now = attached(stored(res["id"]))
     if now != kept:
-        sys.exit(f"draft {res['id']} was written, but its attachments are {now}, not {kept}: check it in Gmail")
+        sys.exit(f"draft {res['id']} was written, but its attachments are {now}, not {kept}: "
+                 f"check it in Gmail. The draft as it was is in {saved if before else 'no file: it was new'}")
     print(json.dumps({"draft_id": res["id"], "message_id": res.get("message", {}).get("id"),
-                      "thread_id": res.get("message", {}).get("threadId"), "attachments": [n for n, _, _ in now]}))
+                      "thread_id": res.get("message", {}).get("threadId"), "attachments": [n for n, _, _ in now],
+                      "to": a.to, "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or "")}))
 
 
 if __name__ == "__main__":
