@@ -25,8 +25,8 @@ METASPEAK = [
 ]
 
 GREETING = r"^\s*(?:hi|hey|hello|dear)\s+[A-Z][\w'-]*"
-CLOSING = r"(?:many |kind |best )?(?:thanks|thank you|best|regards|cheers|sincerely|gracias|saludos)\b[^.?]{0,40}$"
-NAME = r"(?!(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\b)[A-Z][a-z]+(?: [A-Z][\w.'-]+)?$"
+CLOSING = r"(?:many |kind |best )?(?:thanks|thank you|best|regards|cheers|sincerely|gracias|saludos)\b[^.?]{0,40}[.!]?$"
+NAME = r"(?!(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\b)[A-Z][^\W\d_]+(?: [A-Z][\w.'-]+){0,2}$"
 
 RULES = [
     ("metaspeak", METASPEAK),

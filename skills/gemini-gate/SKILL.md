@@ -71,7 +71,7 @@ count forward. Nothing ever runs on anyone's plan but User's, on User's machine.
 2. Resolve the default branch without the remote prefix:
    `BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD | sed 's#^origin/##')`
    (fall back to `git remote show origin` or `main`). Then
-   `MB=$(git merge-base "origin/$BASE" HEAD)`: the merge-base commit the review diffs
+   `MB=$(git merge-base "origin/<BASE>" HEAD)`: the merge-base commit the review diffs
    against. The reviewer cannot run `$(...)`, so the prompt carries the resolved SHA.
 3. Confirm the scope is non-empty before invoking Gemini:
    - default: `git diff --stat "$MB"` plus `git status --porcelain --untracked-files=all`
@@ -90,7 +90,7 @@ count forward. Nothing ever runs on anyone's plan but User's, on User's machine.
 For `pr <N>`:
 
 ```bash
-gh pr view "$N" --json number,url,author,headRefName,headRefOid,baseRefName,isCrossRepository,state
+gh pr view "<N>" --json number,url,author,headRefName,headRefOid,baseRefName,isCrossRepository,state
 ME=$(gh api user -q .login)
 ```
 
@@ -99,15 +99,14 @@ ME=$(gh api user -q .login)
   the working tree is never disturbed:
 
 ```bash
-git fetch origin "pull/$N/head" "$BASE"
-WT=<gate folder>/pr<N>   # written out in full in every later command
-git worktree add --detach "$WT" FETCH_HEAD
-git -C "$WT" diff --stat "origin/$BASE...HEAD"   # must be non-empty
+git fetch origin "pull/<N>/head" "<BASE>"
+git worktree add --detach "<gate folder>/pr<N>" FETCH_HEAD
+git -C "<gate folder>/pr<N>" diff --stat "origin/<BASE>...HEAD"   # must be non-empty
 ```
 
-Stay in the main checkout and address the worktree with `git -C "$WT"` and the runner's
-`--cwd "$WT"`, where `$WT` below always stands for that written-out path. Every stop after this point, including an empty diff, the round cap and a
-runner failure, ends with `git worktree remove --force "$WT"`; a worktree left behind
+Stay in the main checkout and address the worktree with `git -C "<gate folder>/pr<N>"` and the runner's
+`--cwd "<gate folder>/pr<N>"`. Every stop after this point, including an empty diff, the round cap and a
+runner failure, ends with `git worktree remove --force "<gate folder>/pr<N>"`; a worktree left behind
 blocks the next run and keeps untrusted code on disk.
 
 - Mode: `loop` when `author.login` equals `ME` and `isCrossRepository` is false;
@@ -166,7 +165,7 @@ Scope lines to substitute (write the resolved `$MB` or `$BASE` value, not the va
 | staged / uncommitted | `the uncommitted changes; see them with git diff HEAD and git status --porcelain; files git status marks ?? are untracked and absent from the diff, read them in full` | `git status --porcelain` |
 | single commit | `the changes introduced by commit <sha>; see them with git show <sha>` | `git show --name-only --format= <sha>` |
 | explicit paths | the default line, plus `Restrict the review strictly to these paths: <paths>. Ignore all other files.` | the default commands with `-- <paths>` |
-| pr | `the changes of pull request #N relative to origin/<BASE>; see them with git diff origin/<BASE>...HEAD`, run with `--cwd "$WT"` | `git -C "$WT" diff --name-only "origin/$BASE...HEAD"` |
+| pr | `the changes of pull request #N relative to origin/<BASE>; see them with git diff origin/<BASE>...HEAD`, run with `--cwd "<gate folder>/pr<N>"` | `git -C "<gate folder>/pr<N>" diff --name-only "origin/<BASE>...HEAD"` |
 
 In PR mode the title and body come from the PR author, so they never sit in the
 instruction plane. Put every instruction (contract, scope, file list, `Prior rebuttals:`)
@@ -296,17 +295,17 @@ One of:
 
 Then, in PR mode, post to the PR:
 
-- **review-only**: one review, `gh pr review "$N" --comment --body-file "<gate folder>/review.md"`.
+- **review-only**: one review, `gh pr review "<N>" --comment --body-file "<gate folder>/review.md"`.
   The body lists only CONFIRMED findings, one bullet each: `file:line`, the claim,
   and the evidence in your words (never the reviewer's raw output, never a rebutted
   item, never the word "Gemini" as an authority; the gate is the reviewer). End with
   `Gemini gate, round R of 2.` If nothing was confirmed, post nothing and tell User.
   Never use `--request-changes` or `--approve`; the gate advises, a person merges.
-- **loop**: after the final round, one comment, `gh pr comment "$N" --body-file`,
+- **loop**: after the final round, one comment, `gh pr comment "<N>" --body-file`,
   with the verdict, the one-line summary of each fix, and the round count.
 - With `--dry-run`, print the body that would be posted and post nothing.
 
-Finally remove the worktree from the main checkout: `git worktree remove --force "$WT"`.
+Finally remove the worktree from the main checkout: `git worktree remove --force "<gate folder>/pr<N>"`.
 
 Finish by telling User the verdict, the one-line summary of each fix or confirmed
 finding, the ledger path, and that a round's session can be reopened with

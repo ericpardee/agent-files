@@ -68,7 +68,7 @@ def blocked_words():
 
 def scan(label, text, findings):
     words = blocked_words()
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         if ALLOW in line:
             continue
         for pat, what in SHAPES:
@@ -115,11 +115,11 @@ def pushed(findings, remote_name):
             if want and got != want:
                 findings.append(f"{short}: {who} is not {want}")
         scan(f"{short} message", body, findings)
-        for rel in git("diff-tree", "--root", "-r", "-m", "--no-commit-id", "--name-only", "--no-renames", "-z", c).split("\0"):
+        for rel in git("diff-tree", "--root", "-r", "-m", "--no-commit-id", "--name-only", "--no-renames", "--diff-filter=d", "-z", c).split("\0"):
             scan(f"{short} file name", rel, findings)
         rel, header = None, False
         for line in git("-c", "core.quotePath=false", "show", "--format=", "--no-ext-diff", "--no-color", "--text", "--no-renames",
-                        "--src-prefix=a/", "--dst-prefix=b/", "-m", "-U0", c).splitlines():
+                        "--src-prefix=a/", "--dst-prefix=b/", "-m", "-U0", c).split("\n"):
             if line.startswith("diff --git "):
                 rel, header = None, True
             elif header and line.startswith("+++ "):

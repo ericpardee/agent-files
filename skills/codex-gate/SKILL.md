@@ -55,7 +55,7 @@ count forward. Nothing ever runs on anyone's plan but User's, on User's machine.
 For `pr <N>`:
 
 ```bash
-gh pr view "$N" --json number,url,author,headRefName,headRefOid,baseRefName,isCrossRepository,state
+gh pr view "<N>" --json number,url,author,headRefName,headRefOid,baseRefName,isCrossRepository,state
 ME=$(gh api user -q .login)
 ```
 
@@ -65,10 +65,10 @@ ME=$(gh api user -q .login)
 
 ```bash
 GATE=<gate folder>
-git fetch origin "pull/$N/head" "$BASE"
-git worktree add --detach "$GATE/pr$N" FETCH_HEAD
-cd "$GATE/pr$N"
-git diff --stat "origin/$BASE...HEAD"   # must be non-empty
+git fetch origin "pull/<N>/head" "<BASE>"
+git worktree add --detach "$GATE/pr<N>" FETCH_HEAD
+cd "$GATE/pr<N>"
+git diff --stat "origin/<BASE>...HEAD"   # must be non-empty
 ```
 
 - Mode: `loop` when `author.login` equals `ME` and `isCrossRepository` is false;
@@ -280,17 +280,17 @@ One of:
 
 Then, in PR mode, post to the PR:
 
-- **review-only**: one review, `gh pr review "$N" --comment --body-file "<gate folder>/review.md"`.
+- **review-only**: one review, `gh pr review "<N>" --comment --body-file "<gate folder>/review.md"`.
   The body lists only CONFIRMED findings, one bullet each: `file:line`, the claim,
   and the evidence in your words (never the reviewer's raw output, never a rebutted
   item, never the word "Codex" as an authority; the gate is the reviewer). End with
   `Codex gate, round R of 2.` If nothing was confirmed, post nothing and tell User.
   Never use `--request-changes` or `--approve`; the gate advises, a person merges.
-- **loop**: after the final round, one comment, `gh pr comment "$N" --body-file`,
+- **loop**: after the final round, one comment, `gh pr comment "<N>" --body-file`,
   with the verdict, the one-line summary of each fix, and the round count.
 - With `--dry-run`, print the body that would be posted and post nothing.
 
-Finally remove the worktree: `git worktree remove --force "<gate folder>/pr$N"`.
+Finally remove the worktree: `git worktree remove --force "<gate folder>/pr<N>"`.
 
 Finish by telling User the verdict, the one-line summary of each fix or confirmed
 finding, the ledger path, and that the Codex session can be resumed with

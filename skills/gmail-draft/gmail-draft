@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from email import message_from_bytes
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -119,16 +120,40 @@ def draft_text(draft_id):
     return walk(d["message"]["payload"]) or ""
 
 
-def stored(draft_id):
-    """A draft as it stands in Gmail now, as a parsed message."""
+def stored_bytes(draft_id):
+    """A draft as it stands in Gmail now, byte for byte."""
     d = gws("gmail", "users", "drafts", "get", "--params", json.dumps({"userId": "me", "id": draft_id, "format": "raw"}))
-    return message_from_bytes(base64.urlsafe_b64decode(d["message"]["raw"] + "=="), policy=SMTP)
+    return base64.urlsafe_b64decode(d["message"]["raw"] + "==")
+
+
+def stored(draft_id):
+    return message_from_bytes(stored_bytes(draft_id), policy=SMTP)
 
 
 def attached(msg):
     """(name, type, size) of each attachment of a message, to compare a draft before and after a rewrite."""
     return [(p.get_filename(), p.get_content_type(), len(p.get_payload(decode=True) or b"".join(
         x.as_bytes() for x in (p.get_payload() if p.is_multipart() else [])))) for p in msg.iter_attachments()]
+
+
+def loose_text(msg):
+    """How many text parts a message has beside its body (one text part, or a plain and an HTML version of the same
+    text). A rewrite replaces the body, so it would drop them."""
+    found = []
+
+    def visit(part, parent):
+        if part.get_content_type() == "message/rfc822":
+            return
+        if part.is_multipart():
+            for child in part.get_payload():
+                visit(child, part)
+        elif part.get_content_maintype() == "text" and not part.get_filename() and part.get_content_disposition() != "attachment":
+            found.append((part.get_content_type(), parent))
+
+    visit(msg, None)
+    pair = len(found) == 2 and found[0][1] is found[1][1] and found[0][0] != found[1][0] \
+        and found[0][1].get_content_type() == "multipart/alternative"
+    return 0 if len(found) < 2 or pair else len(found) - 1
 
 
 def saved_as(draft_id):
@@ -169,7 +194,8 @@ def main():
                      "same, so a compose window may have it open and would put the old text back. Close it, then pass --force.")
 
     lines = unwrap(open(a.body, encoding="utf-8").read())
-    before = stored(a.update) if a.update else None
+    raw = stored_bytes(a.update) if a.update else b""
+    before = message_from_bytes(raw, policy=SMTP) if raw else None
     if before and any(p.get("Content-ID") and p.get_content_disposition() != "attachment" for p in before.walk()):
         sys.exit("refusing to update: the draft has pictures inside its text, which this tool cannot keep. Edit it in Gmail.")
     keep = (lambda name: str(before[name]) if before and before[name] else None)
@@ -209,14 +235,15 @@ def main():
     kept = attached(before) if before else []
     if before:
         os.makedirs(CACHE, exist_ok=True)
-        saved = os.path.join(CACHE, a.update + ".before.eml")
-        with open(saved, "wb") as f:
-            f.write(before.as_bytes())
+        saved = os.path.join(CACHE, f"{a.update}.before-{time.strftime('%Y%m%d-%H%M%S')}.eml")  # one per run, never replaced
+        with open(saved, "xb") as f:
+            f.write(raw)
         parts = [p for p in before.walk() if not p.is_multipart() and p.get_content_type() not in ("text/plain", "text/html")]
         loose = [p for p in before.walk() if p.get_filename() and p not in list(before.iter_attachments())
                  and not any(p in list(x.walk()) for x in before.iter_attachments())]
-        if loose or (parts and not kept):
-            sys.exit(f"refusing to update: the draft carries files this tool would lose ({len(loose) or len(parts)}). Edit it in Gmail.")
+        extra = loose_text(before)
+        if extra or loose or (parts and not kept):
+            sys.exit(f"refusing to update: the draft carries files this tool would lose ({len(loose) or extra or len(parts)}). Edit it in Gmail.")
     if kept:
         msg.make_mixed()
         for part in before.iter_attachments():  # the original parts, so names, types and encodings stay as they were
@@ -245,7 +272,8 @@ def main():
         with open(os.path.join(CACHE, res["id"] + ext), "w", encoding="utf-8") as f:
             f.write(value)
     if saved_as(res["id"]) != sent_id or norm(draft_text(res["id"]) or "") != norm(text):
-        sys.exit(f"draft {res['id']} was written, but Gmail now holds something else: an open window may have saved over it")
+        sys.exit(f"draft {res['id']} was written, but Gmail now holds something else: an open window may have saved over it."
+                 + (f" The draft as it was is in {saved}" if before else ""))
     now = attached(stored(res["id"]))
     if now != kept:
         sys.exit(f"draft {res['id']} was written, but its attachments are {now}, not {kept}: "
