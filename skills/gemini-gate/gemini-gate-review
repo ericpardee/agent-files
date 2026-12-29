@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Run one Gemini review round through OpenCode and write the final message to a file.
+
+Usage: gemini-gate-review --prompt FILE --out FILE [--model provider/model#variant]
+                          [--cwd DIR] [--session ID] [--timeout SECONDS]
+
+The review runs under the read-only `gemini-gate` agent (install.sh links it into
+~/.config/opencode/agents) with project-local OpenCode config disabled, so a repository
+under review cannot load plugins, MCP servers or an agent override of its own. The default
+model is google/gemini-4-carbon#high; GEMINI_GATE_MODEL or --model overrides it. Only the
+final step's text is written to --out; any error event fails the run and writes nothing.
+The session id, summed token counts and cost go to stderr.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+DEFAULT_MODEL = os.environ.get("GEMINI_GATE_MODEL", "google/gemini-4-carbon#high")
+AGENT = "gemini-gate"
+TOKEN_KEYS = ("input", "output", "reasoning")
+
+
+def project_config(cwd: str) -> list[str]:
+    """OpenCode project config files from cwd up to the git root (or filesystem root)."""
+    hits: list[str] = []
+    d = os.path.realpath(cwd)
+    while True:
+        for name in (".opencode", "opencode.json", "opencode.jsonc"):
+            p = os.path.join(d, name)
+            if os.path.lexists(p):
+                hits.append(p)
+        # .git is a directory in a normal checkout and a file in a worktree or submodule
+        if os.path.lexists(os.path.join(d, ".git")) or os.path.dirname(d) == d:
+            return hits
+        d = os.path.dirname(d)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prompt", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--cwd", default=os.getcwd())
+    ap.add_argument("--session")
+    ap.add_argument("--timeout", type=int, default=1500)
+    ap.add_argument("--allow-project-config", action="store_true",
+                    help="run even if the target holds .opencode/ or opencode.json*")
+    a = ap.parse_args()
+
+    found = project_config(a.cwd)
+    if found and not a.allow_project_config:
+        print("gemini-gate-review: refusing to run, the target carries OpenCode project config "
+              "that could override the read-only agent: " + ", ".join(found)
+              + ". Review it by hand, then rerun with --allow-project-config.", file=sys.stderr)
+        return 3
+
+    with open(a.prompt, encoding="utf-8") as f:
+        prompt = f.read()
+
+    cmd = [
+        "opencode", "run",
+        "--standalone",
+        "--agent", AGENT,
+        "--model", a.model,
+        "--archived",
+        "--format", "json",
+        "--title", "gemini-gate",
+    ]
+    if a.session:
+        cmd += ["--session", a.session]
+    cmd.append(prompt)
+
+    env = dict(os.environ)
+    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+
+    try:
+        proc = subprocess.run(
+            cmd, cwd=a.cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=a.timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"gemini-gate-review: opencode timed out after {a.timeout}s", file=sys.stderr)
+        return 124
+
+    current: list[str] = []      # text of the step in progress
+    final: list[str] = []        # text of the step that finished last
+    carry = False                # previous step stopped on the output limit: keep its text
+    last_reason = None
+    session_id = None
+    errors: list[str] = []
+    tokens = {k: 0 for k in TOKEN_KEYS}
+    cache_read = 0
+    cost = 0.0
+    steps = 0
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        session_id = ev.get("sessionID") or session_id
+        part = ev.get("part") or {}
+        kind = ev.get("type")
+        if kind == "step_start":
+            if not carry:
+                current = []
+            carry = False
+        elif kind == "text" and part.get("text"):
+            current.append(part["text"])
+        elif kind == "step_finish":
+            steps += 1
+            last_reason = part.get("reason")
+            # OpenCode continues a step cut off by the output limit in a new step;
+            # keep what was already written so the report is not truncated to its tail.
+            carry = last_reason == "length"
+            final = current
+            t = part.get("tokens") or {}
+            for k in TOKEN_KEYS:
+                tokens[k] += int(t.get(k) or 0)
+            cache_read += int((t.get("cache") or {}).get("read") or 0)
+            cost += float(part.get("cost") or 0)
+        elif kind == "error" or part.get("type") == "error":
+            errors.append(json.dumps(ev)[:500])
+
+    text = "\n".join(final).strip()
+    if last_reason not in (None, "stop", "length", "end_turn", "end-turn"):
+        errors.append(f"final step reason {last_reason!r}")
+
+    print(f"gemini-gate-review: session {session_id} model {a.model} steps {steps}", file=sys.stderr)
+    print(f"gemini-gate-review: tokens {json.dumps(tokens)} cache_read {cache_read} cost {cost:.4f}", file=sys.stderr)
+    for e in errors:
+        print(f"gemini-gate-review: error event {e}", file=sys.stderr)
+
+    if proc.returncode != 0 or errors or not text:
+        sys.stderr.write(proc.stderr[-2000:])
+        print(f"gemini-gate-review: failed (exit {proc.returncode}, errors {len(errors)}, final text {'yes' if text else 'no'}); nothing written to {a.out}", file=sys.stderr)
+        return proc.returncode or 1
+
+    with open(a.out, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
