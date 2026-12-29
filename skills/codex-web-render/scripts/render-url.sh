@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# render-url.sh: render a JavaScript-heavy or bot-protected URL by delegating to
-# the Codex CLI, which drives a real (headed) browser and extracts the page's
-# visible text. Prints the rendered text to stdout.
+# render-url.sh: render a JavaScript-heavy or bot-protected URL in a real, windowless
+# browser (render.py) and print the page's visible text. A Codex CLI fallback is off
+# unless RENDER_ALLOW_CODEX=1.
 #
 # Usage:
 #   render-url.sh <url> [output_file]
@@ -31,12 +31,6 @@ if [[ -z "$URL" ]]; then
   exit 2
 fi
 
-if ! command -v codex >/dev/null 2>&1; then
-  echo "ERROR: 'codex' CLI not found on PATH." >&2
-  echo "Install it with:  npm i -g @openai/codex   then:  codex login" >&2
-  exit 127
-fi
-
 WORKDIR="$(mktemp -d)"
 cleanup() { rm -rf "$WORKDIR"; }
 trap cleanup EXIT
@@ -51,6 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Only fall back to the heavier Codex agent if this fails (exit 3 = soft-fail).
 # Set RENDER_NO_FAST=1 to skip straight to Codex.
 # ---------------------------------------------------------------------------
+command -v uv >/dev/null 2>&1 || echo "uv not found, so the browser path is skipped: brew install uv" >&2
 if [[ "${RENDER_NO_FAST:-0}" != "1" ]] && command -v uv >/dev/null 2>&1; then
   if uv run --quiet --with playwright python "$SCRIPT_DIR/render.py" "$URL" "$OUT" \
         2>"$WORKDIR/fast.log"; then
@@ -68,6 +63,11 @@ if [[ "${RENDER_ALLOW_CODEX:-0}" != "1" ]]; then
   echo "--dangerously-bypass-approvals-and-sandbox and drives a headed browser." >&2
   echo "Re-run with RENDER_ALLOW_CODEX=1 to allow it." >&2
   exit 3
+fi
+if ! command -v codex >/dev/null 2>&1; then
+  echo "ERROR: 'codex' CLI not found on PATH." >&2
+  echo "Install it with:  npm i -g @openai/codex   then:  codex login" >&2
+  exit 127
 fi
 echo "Falling back to Codex (RENDER_ALLOW_CODEX=1)..." >&2
 

@@ -40,11 +40,11 @@ Then drill winners with `du -xsm <dir>/* | sort -rn | head`, always including:
 | iOS simulators (`~/Library/Developer/CoreSimulator`) | `xcrun simctl delete unavailable`, or `delete all` |
 | Xcode `DerivedData`, `iOS DeviceSupport` | `rm -rf`; rebuilt on demand |
 | `Docker.raw` in `~/Library/Containers/com.docker.docker` | `docker system prune -a` then shrink disk image in Docker settings; if Docker is unused, uninstall or purge data |
-| VM bundles (UTM, Parallels) | Move the bundle to an external drive or delete inside the app |
+| VM bundles (UTM, Parallels) | Personal data: move the bundle to an external drive. Never recommend deleting one unless its contents are verified elsewhere, file by file |
 | `node_modules` / venvs | `fd -HI -t d '^(node_modules|\.venv|venv)$' --prune . <code-dir> -x du -xsm {} \| sort -rn`; delete for inactive repos, rebuild with npm/uv |
 | Time Machine local snapshots | `tmutil deletelocalsnapshots <date>` only if the listing showed any |
 | Fully-synced Dropbox / iCloud folders | Make Available Online Only / Optimize Mac Storage (a move, not a delete) |
-| Messages attachments | System Settings > General > Storage > Messages; warn that iCloud sync propagates deletions to all devices |
+| Messages attachments | Personal data: report the size only. Never recommend deleting any unless verified elsewhere, file by file; iCloud sync propagates deletions to all devices |
 
 ## Output contract
 

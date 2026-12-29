@@ -31,6 +31,7 @@ Exit 0 clean, 1 findings (printed as `file:line: [rule] text`), 2 read error.
   drafts, revisions, reviewers, or process.
 - Em and en dashes (house style bans them).
 - The "isn't just X, it's Y" trope.
+- A greeting line with a comma or with text after the name, and a greeting with no blank line after it.
 
 ## Limits
 

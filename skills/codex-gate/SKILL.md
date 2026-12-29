@@ -48,6 +48,9 @@ count forward. Nothing ever runs on anyone's plan but User's, on User's machine.
    - staged/uncommitted: `git status --porcelain`
    - paths: `git diff --stat $(git merge-base origin/BASE HEAD) -- <paths>`
 4. If the scope is empty, say so and stop. Do not run Codex on nothing.
+5. Make one folder for the gate's own files, outside the repository: run `mktemp -d` and
+   note the path it prints. Every command below writes it as `GATE=<gate folder>`; put the
+   real path there each time, because a shell variable does not survive into the next command.
 
 For `pr <N>`:
 
@@ -61,9 +64,10 @@ ME=$(gh api user -q .login)
   the working tree is never disturbed:
 
 ```bash
+GATE=<gate folder>
 git fetch origin "pull/$N/head" "$BASE"
-git worktree add --detach "/tmp/gate/pr$N" FETCH_HEAD
-cd "/tmp/gate/pr$N"
+git worktree add --detach "$GATE/pr$N" FETCH_HEAD
+cd "$GATE/pr$N"
 git diff --stat "origin/$BASE...HEAD"   # must be non-empty
 ```
 
@@ -127,20 +131,23 @@ every scope. Appending the scope in prose is what replaces the unusable `--base`
 and `--commit` flags.
 
 ```bash
-# Build the prompt: contract, then the scope, then the file list.
+# Build the prompt: contract, then the scope, then the file list. It lives outside the repository, so the
+# untracked-file list below never names the gate's own files.
+GATE=<gate folder>
+[ -s "$GATE/contract.txt" ] || { echo "write the contract to $GATE/contract.txt first" >&2; exit 1; }
 {
-  cat contract.txt
+  cat "$GATE/contract.txt"
   echo
   echo "SCOPE: review only <one of the scope lines below>."
   echo "Inspect it with the git command given. Read each changed file in full,"
   echo "not just the diff hunks. Changed files:"
   { git diff --name-only "$(git merge-base origin/BASE HEAD)"
     git ls-files --others --exclude-standard; } | sed 's/^/  /'
-} > prompt.txt
+} > "$GATE/prompt.txt"
 
 codex exec --ignore-user-config -c features.apps=false -c features.hooks=false \
   -m "$MODEL" --sandbox read-only -c model_reasoning_effort="xhigh" \
-  -o round1.txt "$(cat prompt.txt)" </dev/null 2>/dev/null
+  -o "$GATE/round1.txt" "$(cat "$GATE/prompt.txt")" </dev/null 2>/dev/null
 ```
 
 The three isolation settings keep the reviewer to the repository and the sandbox:
@@ -169,7 +176,7 @@ the gate's read-only guarantee does not depend on a default.
 
 Pass `-o <file>` (`--output-last-message`) so the final message lands in a file
 you can read back during Step 3. With `2>/dev/null` stdout carries only that
-message, but the file survives scrollback and later rounds (`round2.txt`, and
+message, but the file survives scrollback and later rounds (`$GATE/round2.txt`, and
 so on).
 
 If `codex` exits non-zero, stop and report; do not count a failed run as a round.
@@ -205,7 +212,7 @@ In PR mode the same two judgments apply, with different actions:
   as above and is never posted.
 - **loop**: FIX applies the change in the worktree, runs the relevant tests, and
   commits on the PR branch with a message naming the finding (for example
-  `gate: guard nil consult in export (round 1)`), `--no-gpg-sign`. Push with
+  `gate: handle empty input in export (round 1)`), `--no-gpg-sign`. Push with
   `git push origin HEAD:<headRefName>` only after the round's fixes are complete;
   with `--dry-run`, commit nothing and show the diff instead.
 
@@ -281,7 +288,7 @@ Then, in PR mode, post to the PR:
   with the verdict, the one-line summary of each fix, and the round count.
 - With `--dry-run`, print the body that would be posted and post nothing.
 
-Finally remove the worktree: `git worktree remove --force "/tmp/gate/pr$N"`.
+Finally remove the worktree: `git worktree remove --force "<gate folder>/pr$N"`.
 
 Finish by telling User the verdict, the one-line summary of each fix or confirmed
 finding, the ledger path, and that the Codex session can be resumed with

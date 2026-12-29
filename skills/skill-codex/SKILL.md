@@ -10,8 +10,11 @@ full review gate with a fix-or-rebut loop, use the `codex-gate` skill instead.
 
 ## Invocation rules
 
-- Do not pass `-m`. `~/.codex/config.toml` sets the default model; override it
-  only when the user names a model. Pair reviews with
+- Do not pass `-m` for ordinary work: `$CODEX_HOME/config.toml` (`~/.codex` by
+  default) sets the default model. A review names its model: add `-m <model>` to
+  the commands below, with the model the user's standing rules name, or the one
+  they ask for. With neither, `codex-latest-astra` prints the newest Astra where
+  that helper is installed; the `codex-gate` skill ships it. Pair reviews with
   `-c model_reasoning_effort="xhigh"` (options: `none`, `minimal`, `low`,
   `medium`, `high`, `xhigh`).
 - Always redirect stdin from `/dev/null`. `codex exec` appends stdin to the
@@ -41,9 +44,9 @@ parsing with `the argument '--base <BRANCH>' cannot be used with '[PROMPT]'`
 (codex-cli 0.146 through 0.154). So:
 
 - Codex's own review instructions on a scope:
-  `codex exec review --base main </dev/null 2>/dev/null`
+  `codex exec review --base main -c model_reasoning_effort="xhigh" </dev/null 2>/dev/null`
 - Your own instructions: plain `codex exec` with the scope stated in the
-  prompt, for example `codex exec --sandbox read-only "<instructions>. Review
+  prompt, for example `codex exec --sandbox read-only -c model_reasoning_effort="xhigh" "<instructions>. Review
   only the changes on this branch relative to main; see them with git diff
   main...HEAD." </dev/null 2>/dev/null`
 
@@ -51,7 +54,7 @@ parsing with `the argument '--base <BRANCH>' cannot be used with '[PROMPT]'`
 
 `codex exec resume --last "<prompt>" </dev/null 2>/dev/null` continues the
 previous session with its original model and reasoning effort, but not its
-sandbox: a resumed run takes `sandbox_mode` from `~/.codex/config.toml`, which
+sandbox: a resumed run takes `sandbox_mode` from `$CODEX_HOME/config.toml`, which
 can be `danger-full-access`. `resume` has no `--sandbox` flag, so a review
 resumed from a read-only run passes `-c sandbox_mode="read-only"`. Pass no
 other configuration flags when resuming unless the user asks. After any run,
@@ -61,10 +64,10 @@ tell the user the session can be resumed this way.
 
 | Use case | Command |
 | --- | --- |
-| Review a branch | `codex exec review --base main </dev/null 2>/dev/null` |
-| Review uncommitted work | `codex exec review --uncommitted </dev/null 2>/dev/null` |
-| Review one commit | `codex exec review --commit abc123 </dev/null 2>/dev/null` |
-| Review with your own instructions | `codex exec --sandbox read-only "<instructions> Review only <scope>." </dev/null 2>/dev/null` |
+| Review a branch | `codex exec review --base main -c model_reasoning_effort="xhigh" </dev/null 2>/dev/null` |
+| Review uncommitted work | `codex exec review --uncommitted -c model_reasoning_effort="xhigh" </dev/null 2>/dev/null` |
+| Review one commit | `codex exec review --commit abc123 -c model_reasoning_effort="xhigh" </dev/null 2>/dev/null` |
+| Review with your own instructions | `codex exec --sandbox read-only -c model_reasoning_effort="xhigh" "<instructions> Review only <scope>." </dev/null 2>/dev/null` |
 | Apply edits | `codex exec --sandbox workspace-write "Refactor ..." </dev/null 2>/dev/null` |
 | Resume | `codex exec resume --last "continue with ..." </dev/null 2>/dev/null` |
 | Resume a read-only review | `codex exec resume --last -c sandbox_mode="read-only" "round 2 ..." </dev/null 2>/dev/null` |

@@ -1,6 +1,6 @@
 ---
 name: advanced-prompt-improver
-description: Use when improving, reviewing, or writing a prompt for frontier models (Claude 4.6+/Opus 5/Fable 5, GPT-5.x class) - delegation briefs, agent goals, system prompts, CLAUDE.md files, or skills. Triggers on "improve this prompt", "why did this prompt fail", "write the kickoff for", "review my CLAUDE.md/skill", or /advanced-prompt-improver. For quick single-message polish the older prompt-improver also works; this skill is the researched 2026 frontier-model version.
+description: Use when improving, reviewing, or writing a prompt for current frontier models - delegation briefs, agent goals, system prompts, CLAUDE.md files, or skills. Triggers on "improve this prompt", "why did this prompt fail", "write the kickoff for", "review my CLAUDE.md/skill", or /advanced-prompt-improver.
 ---
 
 # Advanced Prompt Improver
@@ -25,7 +25,7 @@ Research-grounded (2026 sources at bottom). The one-line thesis, confirmed by An
 
 ## Delete on sight (2026 delete list)
 
-- "Think step by step" / "explain your reasoning" / "show your thinking": built into reasoning models; on Fable 5 reasoning-echo instructions can trigger a refusal category. (Exception: still valid on non-reasoning fast paths.)
+- "Think step by step" / "explain your reasoning" / "show your thinking": built into reasoning models; on current Claude models reasoning-echo instructions can trigger a refusal. (Exception: still valid on non-reasoning fast paths.)
 - ALL-CAPS, "CRITICAL:", "YOU MUST" stacking: tuned for 2023-24 undertriggering, now causes overtriggering. Plain "Use X when..." works. Keep emphasis as a scarce resource: one or two per prompt, maximum.
 - Contradictions and duplicates: the single most expensive defect on reasoning models; they burn reasoning tokens reconciling forks like "prefer stdlib" vs "use packages when simpler." State each instruction once; when adding a rule, delete its older, softer sibling.
 - Elaborate persona paragraphs: measured accuracy NEGATIVE on factual tasks. A one-sentence role for voice and audience is the surviving form.

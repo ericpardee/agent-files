@@ -5,8 +5,8 @@ description: >-
   built-in WebFetch tool cannot read (WebFetch returns an empty body, a loading
   spinner, an "enable JavaScript" notice, or just nav/boilerplate from an
   un-hydrated app shell). Drives a real system browser headless (no visible
-  window, ~5-10s) and returns the page's fully rendered visible text, falling
-  back to the Codex CLI only if that fails. Use this when the target URL matches
+  window, ~5-10s) and returns the page's fully rendered visible text. A Codex CLI
+  fallback exists but is off by default. Use this when the target URL matches
   the bundled problem-sites list (e.g. claude.ai/share links and other
   single-page apps), or when a WebFetch result for any URL comes back empty,
   truncated, or like an un-rendered SPA shell.
@@ -40,11 +40,11 @@ Use it in either of these cases:
 
 1. **The URL is on the known problem list.** Before calling `WebFetch`, read
    `problem-sites.txt` in this skill's directory. If the target URL contains any
-   pattern listed there, skip `WebFetch` entirely and render with Codex. The
+   pattern listed there, skip `WebFetch` entirely and render with the script below. The
    list is seeded with `claude.ai/share`.
 
 2. **A `WebFetch` result looks un-rendered.** If you did call `WebFetch` and the
-   result looks like an un-hydrated shell, fall back to Codex. Tell-tale signs:
+   result looks like an un-hydrated shell, render it with the script below. Tell-tale signs:
    - Near-empty body, or only nav/footer boilerplate with no real content.
    - Text such as "You need to enable JavaScript to run this app".
    - A loading spinner / skeleton and none of the content you asked about.
@@ -69,7 +69,7 @@ because that path gives Codex full access and a headed browser.
 ## Maintaining the problem-sites list
 
 When you find a new domain that consistently returns an un-rendered shell from
-`WebFetch`, offer to add it so future fetches skip straight to Codex. Append one
+`WebFetch`, offer to add it so future fetches skip straight to this skill. Append one
 URL substring per line to:
 
 ```
