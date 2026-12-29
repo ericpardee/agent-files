@@ -45,6 +45,7 @@ type draft struct {
 	ID            string `json:"id"`
 	LastUpdatedTS string `json:"last_updated_ts"`
 	DateCreated   int64  `json:"date_created"`
+	DateScheduled int64  `json:"date_scheduled"`
 	IsSent        bool   `json:"is_sent"`
 	IsDeleted     bool   `json:"is_deleted"`
 	FromComposer  bool   `json:"is_from_composer"`
@@ -262,7 +263,11 @@ func main() {
 			if len(os.Args) > 2 && ch != os.Args[2] {
 				continue
 			}
-			fmt.Printf("%s\t%s\tthread=%s\tcreated=%d\t%s\n", d.ID, ch, th, d.DateCreated, text(d.Blocks))
+			sched := "no"
+			if d.DateScheduled > 0 {
+				sched = time.Unix(d.DateScheduled, 0).Format("2006-01-02T15:04")
+			}
+			fmt.Printf("%s\t%s\tthread=%s\tcreated=%d\tscheduled=%s\t%s\n", d.ID, ch, th, d.DateCreated, sched, text(d.Blocks))
 		}
 	case "raw":
 		var rawList struct {
