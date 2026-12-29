@@ -136,6 +136,13 @@ def attached(msg):
         x.as_bytes() for x in (p.get_payload() if p.is_multipart() else [])))) for p in msg.iter_attachments()]
 
 
+def envelope(draft_id):
+    """The draft's own recipients, subject and files, for a refusal: --force must not undo a change to one unseen."""
+    msg = stored(draft_id)
+    rows = [f"{k}: {msg[k]}" for k in ("To", "Cc", "Bcc", "Subject") if msg[k]]
+    return "The draft now has " + "; ".join(rows + [f"file: {n}" for n, _, _ in attached(msg)]) + "."
+
+
 def loose_text(msg):
     """How many text parts a message has beside its body (one text part, or a plain and an HTML version of the same
     text). A rewrite replaces the body, so it would drop them."""
@@ -169,7 +176,7 @@ def norm(t):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--body", required=True)
-    ap.add_argument("--to", required=True)
+    ap.add_argument("--to", help="required for a new draft; with --update the draft keeps its own unless this is given")
     ap.add_argument("--cc", help="with --update, an empty value removes the copies the draft has")
     ap.add_argument("--bcc", help="the same, for blind copies")
     ap.add_argument("--from", dest="from_addr", help="send-as alias to put in the From header")
@@ -179,6 +186,8 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="overwrite a draft even if it was edited in Gmail since this tool wrote it")
     a = ap.parse_args()
+    if not a.to and not a.update:
+        ap.error("--to is required for a new draft")
 
     if a.update and not a.force:
         # Refuse to clobber edits made in Gmail: the draft must still match what we last wrote.
@@ -187,20 +196,23 @@ def main():
         if not os.path.exists(cached) or norm(open(cached, encoding="utf-8").read()) != norm(now):
             sys.exit("refusing to update: the draft was edited in Gmail since gmail-draft last wrote it "
                      "(or was never written by it). Read the current draft and merge your change into it, "
-                     "or pass --force to overwrite.")
+                     f"or pass --force to overwrite. {envelope(a.update)}")
         seen = os.path.join(CACHE, a.update + ".id")
         if os.path.exists(seen) and open(seen, encoding="utf-8").read() != saved_as(a.update):
             sys.exit("refusing to update: Gmail saved this draft since gmail-draft last wrote it, although the text is the "
-                     "same, so a compose window may have it open and would put the old text back. Close it, then pass --force.")
+                     "same, so a compose window may have it open and would put the old text back. Close it, then pass --force. "
+                     f"Something other than the text may have been changed there too. {envelope(a.update)}")
 
     lines = unwrap(open(a.body, encoding="utf-8").read())
     raw = stored_bytes(a.update) if a.update else b""
     before = message_from_bytes(raw, policy=SMTP) if raw else None
-    if before and any(p.get("Content-ID") and p.get_content_disposition() != "attachment" for p in before.walk()):
+    if before and any(
+            p.get("Content-ID") and p.get_content_disposition() != "attachment" and not any(p in list(x.walk()) for x in before.iter_attachments())
+            for p in before.walk()):
         sys.exit("refusing to update: the draft has pictures inside its text, which this tool cannot keep. Edit it in Gmail.")
     keep = (lambda name: str(before[name]) if before and before[name] else None)
     msg = EmailMessage(policy=SMTP)
-    msg["To"] = a.to
+    msg["To"] = a.to or keep("To") or ""
     for name, value in (("From", a.from_addr or keep("From")), ("Cc", keep("Cc") if a.cc is None else a.cc), ("Bcc", keep("Bcc") if a.bcc is None else a.bcc)):
         if value:
             msg[name] = value
@@ -267,6 +279,7 @@ def main():
     if not res.get("id"):
         sys.exit(f"no draft id returned: {json.dumps(res)[:400]}")
     sent_id, text = res["message"]["id"], plain(lines)
+    print(f"draft {res['id']} written, checking it", file=sys.stderr)
     os.makedirs(CACHE, exist_ok=True)
     for ext, value in ((".txt", text), (".id", sent_id)):  # what this tool wrote, never what a later read finds
         with open(os.path.join(CACHE, res["id"] + ext), "w", encoding="utf-8") as f:
@@ -276,11 +289,12 @@ def main():
                  + (f" The draft as it was is in {saved}" if before else ""))
     now = attached(stored(res["id"]))
     if now != kept:
+        os.remove(os.path.join(CACHE, res["id"] + ".txt"))  # the next update must not pass as if this one had worked
         sys.exit(f"draft {res['id']} was written, but its attachments are {now}, not {kept}: "
                  f"check it in Gmail. The draft as it was is in {saved if before else 'no file: it was new'}")
     print(json.dumps({"draft_id": res["id"], "message_id": res.get("message", {}).get("id"),
                       "thread_id": res.get("message", {}).get("threadId"), "attachments": [n for n, _, _ in now],
-                      "to": a.to, "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or "")}))
+                      "to": str(msg["To"]), "cc": str(msg["Cc"] or ""), "bcc": str(msg["Bcc"] or "")}))
 
 
 if __name__ == "__main__":
