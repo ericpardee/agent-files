@@ -25,6 +25,8 @@ METASPEAK = [
 ]
 
 GREETING = r"^\s*(?:hi|hey|hello|dear)\s+[A-Z][\w'-]*"
+CLOSING = r"(?:many |kind |best )?(?:thanks|thank you|best|regards|cheers|sincerely|gracias|saludos)\b[^.?]{0,40}$"
+NAME = r"(?!(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\b)[A-Z][a-z]+(?: [A-Z][\w.'-]+)?$"
 
 RULES = [
     ("metaspeak", METASPEAK),
@@ -42,6 +44,11 @@ def lint(path):
         print(f"ERROR reading {path}: {exc}")
         return None
     findings = []
+    text = [(n, re.sub(r"^\s*>\s?", "", line).strip()) for n, line in enumerate(lines, 1)]
+    text = [(n, line) for n, line in text if line]
+    if (len(text) > 2 and any(re.match(GREETING, line, re.IGNORECASE) for _, line in text[:4])
+            and re.match(CLOSING, text[-2][1], re.IGNORECASE) and re.match(NAME, text[-1][1])):
+        findings.append((text[-1][0], "typed signature: the mail program adds it", text[-1][1]))
     for lineno, line in enumerate(lines, 1):
         if re.match(GREETING + r"\s*$", line, re.IGNORECASE) and lineno < len(lines) and lines[lineno].strip():
             findings.append((lineno, "greeting: blank line must follow", line.strip()[:120]))
