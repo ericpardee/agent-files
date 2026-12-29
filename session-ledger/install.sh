@@ -54,6 +54,9 @@ LEDGER_FILE=$LEDGER_FILE
 # Which CLI distills: claude (claude -p with MODEL) or codex (codex exec with
 # CODEX_MODEL, empty = Codex's configured default, and CODEX_REASONING_EFFORT).
 #DISTILL_TOOL=claude
+
+# 1 runs claude -p with --safe-mode: no CLAUDE.md, rules, skills or hooks in a summary run.
+#CLAUDE_SAFE_MODE=0
 #CODEX_MODEL=
 #CODEX_REASONING_EFFORT=low
 

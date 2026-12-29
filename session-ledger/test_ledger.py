@@ -234,6 +234,9 @@ def test_distill_runs_claude_without_tools_in_the_default_environment(tmp_path, 
     argv, kw = calls[0]
     _assert_no_tools(argv)
     assert kw.get("env") is None
+    assert "--safe-mode" not in argv
+    ledger.run_claude("prompt", {"MODEL": "claude-sonnet-5-5", "CLAUDE_SAFE_MODE": "1"})
+    assert calls[1][0] == argv + ["--safe-mode"]
 
 
 def test_codex_excerpt_keeps_completed_work_after_a_followup(tmp_path):

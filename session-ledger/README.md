@@ -111,6 +111,7 @@ variables with the same names override the file.
 | `INSTALL_LABEL` | `default` | Name of this install in the alert router's events (one per machine or config dir) |
 | `CODEX_SESSIONS_DIR` | `$CODEX_HOME/sessions` or `~/.codex/sessions` | Codex rollouts to sweep; `none` disables |
 | `DISTILL_TOOL` | `claude` | `claude` (claude -p) or `codex` (codex exec) |
+| `CLAUDE_SAFE_MODE` | `0` | `1` runs `claude -p` with `--safe-mode`, so a summary does not load the standing instructions, skills and hooks it has no use for |
 | `CODEX_MODEL` | unset | Model for `codex exec` distills; unset uses Codex's configured model |
 | `CODEX_REASONING_EFFORT` | `low` | Reasoning effort for `codex exec` distills |
 | `BACKFILL_MAX_AGE_DAYS` | `30` | A never-seen session older than this is marked stale, not distilled; `--seed --days N` backfills deliberately |

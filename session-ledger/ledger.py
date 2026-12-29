@@ -75,6 +75,7 @@ DEFAULTS = {
     # Which CLI distills: "claude" (claude -p, MODEL) or "codex" (codex exec,
     # CODEX_MODEL and CODEX_REASONING_EFFORT; empty model = Codex's default).
     "DISTILL_TOOL": "claude",
+    "CLAUDE_SAFE_MODE": "0",
     "CODEX_MODEL": "",
     "CODEX_REASONING_EFFORT": "low",
     # A session never seen before whose last activity is older than this is
@@ -313,7 +314,7 @@ def die(msg, code=1):
 def load_config():
     cfg = read_env_file()
     for key in ("LEDGER_FILE", "MODEL", "PROJECTS_DIR", "MIN_NEW_PROMPTS", "MAX_EXCERPT_CHARS",
-                "POST_SWEEP_CMD", "CODEX_SESSIONS_DIR", "DISTILL_TOOL", "CODEX_MODEL",
+                "POST_SWEEP_CMD", "CODEX_SESSIONS_DIR", "DISTILL_TOOL", "CLAUDE_SAFE_MODE", "CODEX_MODEL",
                 "CODEX_REASONING_EFFORT", "BACKFILL_MAX_AGE_DAYS",
                 "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY",
                 "ALERT_ROUTER_URL", "ALERT_ROUTER_TOKEN", "INSTALL_LABEL"):
@@ -836,7 +837,8 @@ def run_claude(prompt, cfg, timeout=DISTILL_TIMEOUT_SECONDS, thinking=True):
     env = None if thinking else dict(os.environ, MAX_THINKING_TOKENS="0")
     try:
         proc = subprocess.run(
-            ["claude", "-p", "--model", cfg["MODEL"], "--tools", "", "--disallowedTools", "mcp__*"],
+            ["claude", "-p", "--model", cfg["MODEL"], "--tools", "", "--disallowedTools", "mcp__*"]
+            + (["--safe-mode"] if cfg.get("CLAUDE_SAFE_MODE") == "1" else []),
             input=prompt,
             capture_output=True,
             text=True,
