@@ -1,0 +1,3 @@
+#!/bin/sh
+# git gives the refs being pushed on stdin: every commit they would publish is checked.
+exec python3 "$(git rev-parse --show-toplevel)/hooks/lint.py" --push

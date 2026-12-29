@@ -2,4 +2,4 @@
 /*.txt
 __pycache__/
 
-hooks/blocked-words.local.txt
+hooks/blocked-words.local.txt*
