@@ -10,16 +10,19 @@ Create Gmail drafts that read like ones typed in Gmail's own compose window. The
 ## Usage
 
 ```sh
-gmail-draft --body FILE --to ADDR [--cc ADDR] [--subject S] [--reply-to MESSAGE_ID] [--update DRAFT_ID] [--force]
+gmail-draft --body FILE --to ADDR [--cc ADDR] [--from ALIAS] [--subject S] [--reply-to MESSAGE_ID] [--update DRAFT_ID] [--force]
 ```
 
 - `--body FILE`: one paragraph per line, a blank line between paragraphs. Runs of `- ` or `1. ` lines become real Gmail lists; `**text**` becomes bold.
+- `--from ALIAS`: a verified send-as alias for the From header (a reply in a thread sent from an alias needs it, or Gmail falls back to the primary address).
 - `--reply-to MESSAGE_ID`: threads the draft under that message (In-Reply-To, References, threadId, "Re:" subject).
-- `--update DRAFT_ID`: replaces that draft in place so its id and an open Gmail window stay valid. It refuses to run if the draft was edited in Gmail since this tool last wrote it; merge the hand edits into the body, or pass `--force`.
+- `--update DRAFT_ID`: replaces that draft's text in place and keeps its id, thread and attachments. It refuses to run if Gmail saved the draft since this tool last wrote it, which means it was edited there or a compose window has it open. An open window does not show the change, and its next save puts the old text back: wait until it is closed, merge any hand edits into the body, then pass `--force`.
 - Another Google account: set `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` to that account's gws config directory before calling.
 
 ## Rules
 
+- If a skill holds the user's own rules for messages (such as `message-drafting`), load it before writing or changing the text. This skill only covers how a draft is built and stored.
 - Never hard-wrap prose. The tool unwraps lines inside a paragraph, adds the HTML part, and keeps the plain-text part on long lines, so the recipient never sees ragged breaks.
 - Drafts only. Sending stays with the user; report the draft id and stop.
-- When a draft is superseded, update it in place or delete the old one before creating a replacement; never leave two drafts in one thread.
+- When a draft is superseded, update it in place with `--update`; never delete and recreate it, and never leave two drafts in one thread.
+- Read the draft back after a minute, not only at once: an open window can still overwrite it.

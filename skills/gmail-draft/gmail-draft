@@ -8,16 +8,16 @@ own compose stores mail, so the recipient never sees ragged line breaks.
 Runs of "- " (or "1. ") lines become real Gmail bullet (or numbered) lists, and
 **text** becomes bold, so a "**Still open**" line is a bold heading.
 
---update refuses to run if the draft was edited in Gmail since this tool last
-wrote it, so hand edits are never overwritten; merge into the current text, or
-pass --force.
+--update keeps the draft's attachments. It refuses to run if Gmail saved the draft
+since this tool last wrote it (an edit there, or an open compose window whose next
+save would undo the change); merge into the current text, or pass --force.
 
 Usage:
-  gmail-draft --body FILE --to ADDR [--cc ADDR] [--subject S] [--reply-to MESSAGE_ID] [--update DRAFT_ID]
+  gmail-draft --body FILE --to ADDR [--cc ADDR] [--subject S] [--from ALIAS] [--reply-to MESSAGE_ID] [--update DRAFT_ID] [--force]
 
 --reply-to threads the draft under that message (In-Reply-To, References,
 threadId, "Re:" subject). --update DRAFT_ID replaces that draft in place, so its
-id and an open Gmail window stay valid; without --reply-to it keeps the
+id stays valid; without --reply-to it keeps the
 draft's thread, reply headers and subject. Uses the gws CLI with whatever
 GOOGLE_WORKSPACE_CLI_CONFIG_DIR is set (point it at another account's gws config dir).
 """
@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from email import message_from_bytes
 from email.message import EmailMessage
 from email.policy import SMTP
 
@@ -118,6 +119,24 @@ def draft_text(draft_id):
     return walk(d["message"]["payload"]) or ""
 
 
+def stored(draft_id):
+    """A draft as it stands in Gmail now, as a parsed message."""
+    d = gws("gmail", "users", "drafts", "get", "--params", json.dumps({"userId": "me", "id": draft_id, "format": "raw"}))
+    return message_from_bytes(base64.urlsafe_b64decode(d["message"]["raw"] + "=="), policy=SMTP)
+
+
+def attached(msg):
+    """(name, type, size) of each attachment of a message, to compare a draft before and after a rewrite."""
+    return [(p.get_filename(), p.get_content_type(), len(p.get_payload(decode=True) or b"".join(
+        x.as_bytes() for x in (p.get_payload() if p.is_multipart() else [])))) for p in msg.iter_attachments()]
+
+
+def saved_as(draft_id):
+    """The id of the message a draft holds. Gmail gives a draft a new one every time it is saved."""
+    return gws("gmail", "users", "drafts", "get", "--params",
+               json.dumps({"userId": "me", "id": draft_id, "format": "minimal"}))["message"]["id"]
+
+
 def norm(t):
     return re.sub(r"\s+", " ", t).strip()
 
@@ -127,6 +146,7 @@ def main():
     ap.add_argument("--body", required=True)
     ap.add_argument("--to", required=True)
     ap.add_argument("--cc")
+    ap.add_argument("--from", dest="from_addr", help="send-as alias to put in the From header")
     ap.add_argument("--subject")
     ap.add_argument("--reply-to", dest="reply_to")
     ap.add_argument("--update", help="draft id to replace in place (keeps the id)")
@@ -142,12 +162,21 @@ def main():
             sys.exit("refusing to update: the draft was edited in Gmail since gmail-draft last wrote it "
                      "(or was never written by it). Read the current draft and merge your change into it, "
                      "or pass --force to overwrite.")
+        seen = os.path.join(CACHE, a.update + ".id")
+        if os.path.exists(seen) and open(seen, encoding="utf-8").read() != saved_as(a.update):
+            sys.exit("refusing to update: Gmail saved this draft since gmail-draft last wrote it, although the text is the "
+                     "same, so a compose window may have it open and would put the old text back. Close it, then pass --force.")
 
     lines = unwrap(open(a.body, encoding="utf-8").read())
+    before = stored(a.update) if a.update else None
+    if before and any(p.get("Content-ID") and p.get_content_disposition() != "attachment" for p in before.walk()):
+        sys.exit("refusing to update: the draft has pictures inside its text, which this tool cannot keep. Edit it in Gmail.")
+    keep = (lambda name: str(before[name]) if before and before[name] else None)
     msg = EmailMessage(policy=SMTP)
     msg["To"] = a.to
-    if a.cc:
-        msg["Cc"] = a.cc
+    for name, value in (("From", a.from_addr or keep("From")), ("Cc", a.cc or keep("Cc")), ("Bcc", keep("Bcc"))):
+        if value:
+            msg[name] = value
     thread_id = None
     subject = a.subject
     if a.reply_to:
@@ -176,6 +205,11 @@ def main():
     msg["Subject"] = subject or ""
     msg.set_content(plain(lines))
     msg.add_alternative(to_html(lines), subtype="html")
+    kept = attached(before) if before else []
+    if kept:
+        msg.make_mixed()
+        for part in before.iter_attachments():  # the original parts, so names, types and encodings stay as they were
+            msg.attach(part)
 
     # gws only uploads files under its working directory, so run it inside a temp dir.
     with tempfile.TemporaryDirectory() as tmp:
@@ -194,11 +228,18 @@ def main():
                       "--upload-content-type", "message/rfc822", cwd=tmp)
     if not res.get("id"):
         sys.exit(f"no draft id returned: {json.dumps(res)[:400]}")
+    sent_id, text = res["message"]["id"], plain(lines)
     os.makedirs(CACHE, exist_ok=True)
-    with open(os.path.join(CACHE, res["id"] + ".txt"), "w", encoding="utf-8") as f:
-        f.write(draft_text(res["id"]))
+    for ext, value in ((".txt", text), (".id", sent_id)):  # what this tool wrote, never what a later read finds
+        with open(os.path.join(CACHE, res["id"] + ext), "w", encoding="utf-8") as f:
+            f.write(value)
+    if saved_as(res["id"]) != sent_id or norm(draft_text(res["id"]) or "") != norm(text):
+        sys.exit(f"draft {res['id']} was written, but Gmail now holds something else: an open window may have saved over it")
+    now = attached(stored(res["id"]))
+    if now != kept:
+        sys.exit(f"draft {res['id']} was written, but its attachments are {now}, not {kept}: check it in Gmail")
     print(json.dumps({"draft_id": res["id"], "message_id": res.get("message", {}).get("id"),
-                      "thread_id": res.get("message", {}).get("threadId")}))
+                      "thread_id": res.get("message", {}).get("threadId"), "attachments": [n for n, _, _ in now]}))
 
 
 if __name__ == "__main__":
