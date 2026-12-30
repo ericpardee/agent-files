@@ -34,7 +34,7 @@ flowchart LR
 ```
 
 1. A session learns something durable. The agent saves it as a per-project memory, or, if it is the state of an initiative, appends a dated line to the hub spoke.
-2. The session ends. A hook hands the transcript to `session-ledger`, which writes a four-line entry to the ledger within seconds. A nightly sweep catches sessions the hook missed. A weekly pass merges related entries and lists facts worth promoting to memory.
+2. The session ends. A hook hands the transcript to `session-ledger`, which writes a four-line entry to the ledger within seconds. A nightly sweep catches sessions the hook missed. A weekly pass keeps the newest entry of each session and lists facts worth promoting to memory.
 3. File sync carries the memory directories and ledgers to the home server; the hubs arrive through GitHub on a timer.
 4. The assistant reads layers 2 through 4. It never sees a transcript; the ledger entry is all it knows about a session.
 
