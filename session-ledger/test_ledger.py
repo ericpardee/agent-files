@@ -12,26 +12,26 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ledger  # noqa: E402
 
-CODEX_ID = "01a079ba-21df-7d43-8669-01a775a9b53e"
+CODEX_ID = "01a00000-0000-7000-8000-000000000001"
 
 
 def _rollout(tmp_path, records, name=None, sid=CODEX_ID):
     day = tmp_path / "sessions" / "2026" / "09" / "06"
     day.mkdir(parents=True, exist_ok=True)
-    path = day / (name or "rollout-2026-09-06T19-37-16-%s.jsonl" % sid)
+    path = day / (name or "rollout-2026-09-06T12-00-00-%s.jsonl" % sid)
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
     return path
 
 
 def _meta(**over):
-    payload = {"id": CODEX_ID, "cwd": "/Users/eric/proj", "originator": "codex-tui",  # lint-allow: placeholder path
+    payload = {"id": CODEX_ID, "cwd": "/Users/example/proj", "originator": "codex-tui",  # lint-allow: placeholder path
                "source": "cli", "thread_source": "user"}
     payload.update(over)
-    return {"timestamp": "2026-09-07T02:37:16.889Z", "type": "session_meta", "payload": payload}
+    return {"timestamp": "2026-09-07T02:00:00.000Z", "type": "session_meta", "payload": payload}
 
 
 def _user(text):
-    return {"timestamp": "2026-09-07T02:37:20.366Z", "type": "response_item",
+    return {"timestamp": "2026-09-07T02:00:10.000Z", "type": "response_item",
             "payload": {"type": "message", "role": "user",
                         "content": [{"type": "input_text", "text": text}]}}
 
@@ -57,11 +57,11 @@ def test_codex_rollout_parses_prompts_reply_cwd_and_id(tmp_path):
     info = ledger.parse_session(str(path))
     assert info["tool"] == "codex"
     assert info["session_id"] == CODEX_ID
-    assert info["cwd"] == "/Users/eric/proj"  # lint-allow: placeholder path
+    assert info["cwd"] == "/Users/example/proj"  # lint-allow: placeholder path
     assert info["prompts"] == ["Fix the flaky broker test", "what is wrong here"]
     assert info["last_assistant"] == "Done: lock added, tests pass."
     assert info["title"] == "Fix the flaky broker test"
-    assert info["first_ts"].startswith("2026-09-07T02:37:16")
+    assert info["first_ts"].startswith("2026-09-07T02:00:00")
     assert info["excluded"] is None
     assert ledger.resume_command(info) == "codex resume " + CODEX_ID
 
@@ -80,7 +80,7 @@ def test_scripted_and_subagent_codex_runs_are_excluded(tmp_path, meta):
 def test_claude_transcript_still_parses(tmp_path):
     path = tmp_path / "abc.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in [
-        {"type": "user", "sessionId": "abc", "cwd": "/Users/eric/repo", "timestamp": "2026-09-01T10:00:00Z",  # lint-allow: placeholder path
+        {"type": "user", "sessionId": "abc", "cwd": "/Users/example/repo", "timestamp": "2026-09-01T10:00:00Z",  # lint-allow: placeholder path
          "message": {"role": "user", "content": "add a test"}},
         {"type": "assistant", "timestamp": "2026-09-01T10:01:00Z",
          "message": {"role": "assistant", "content": [{"type": "text", "text": "Added."}]}},
@@ -101,7 +101,7 @@ def test_find_sessions_covers_both_layouts(tmp_path):
     cfg = {"PROJECTS_DIR": str(tmp_path / "projects"), "CODEX_SESSIONS_DIR": str(tmp_path / "sessions")}
     found = dict(ledger.find_sessions(cfg))
     assert set(found) == {"claude-1", CODEX_ID}
-    assert found[CODEX_ID].endswith("rollout-2026-09-06T19-37-16-%s.jsonl" % CODEX_ID)
+    assert found[CODEX_ID].endswith("rollout-2026-09-06T12-00-00-%s.jsonl" % CODEX_ID)
 
 
 def test_codex_dir_defaults_and_none(monkeypatch, tmp_path):
@@ -158,59 +158,9 @@ def test_never_seen_old_sessions_are_stale_unless_forced():
     assert not ledger.session_is_stale({"last_ts": old}, {"BACKFILL_MAX_AGE_DAYS": 0})
 
 
-def test_dream_accepts_the_legacy_header():
-    assert "# Claude Code session ledger" in ledger.LEGACY_LEDGER_HEADERS
-    assert ledger.LEDGER_HEADER == "# Coding agent session ledger"
-
-
 def _assert_no_tools(argv):
     assert argv[argv.index("--tools") + 1] == ""
     assert argv[argv.index("--disallowedTools") + 1] == "mcp__*"
-
-
-def test_dream_runs_claude_with_thinking_and_tools_off(tmp_path, monkeypatch):
-    # With thinking on, a 150 KB ledger rewrite spent the whole output limit
-    # thinking, the reply came back split across turns, and claude -p printed
-    # only the last fragment. With tools on, the model saved the rewrite with
-    # the Write tool instead of returning it and ended on a question. Either
-    # way the header check rejected the output as malformed.
-    path = tmp_path / "ledger.md"
-    content = ledger.LEDGER_HEADER + "\n\n## 2026-09-06 entry\n- Outcome: kept\n"
-    path.write_text(content)
-    calls = []
-
-    def fake_run(argv, **kw):
-        calls.append((argv, kw))
-
-        class Proc:
-            returncode = 0
-            stdout = content
-            stderr = ""
-        return Proc()
-
-    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
-    monkeypatch.setattr(ledger, "RUNS_DIR", str(tmp_path / "runs"))
-    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "ledger.log"))
-    ledger.mode_dream({"LEDGER_FILE": str(path), "MODEL": "claude-sonnet-5-5"}, dry_run=False)
-    argv, kw = calls[0]
-    assert argv[:2] == ["claude", "-p"]
-    _assert_no_tools(argv)
-    assert kw["env"]["MAX_THINKING_TOKENS"] == "0"
-    assert kw["env"]["PATH"] == os.environ["PATH"]
-
-
-def test_dream_drops_chatter_before_the_header(tmp_path, monkeypatch):
-    # The rewrite itself was complete; the reply just opened with a sentence.
-    path = tmp_path / "ledger.md"
-    content = ledger.LEDGER_HEADER + "\n\n## 2026-09-06 entry\n- Outcome: kept\n"
-    path.write_text(content)
-    reply = "I'll consolidate the ledger, merging duplicate entries.\n\n" + content
-    monkeypatch.setattr(ledger, "run_claude", lambda *a, **k: (reply, None))
-    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "ledger.log"))
-    ledger.mode_dream({"LEDGER_FILE": str(path), "MODEL": "claude-sonnet-5-5"}, dry_run=False)
-    assert path.read_text() == content
-    assert ledger.drop_preamble("Sure:\n```markdown\n" + content + "```\n") == content.rstrip()
-    assert ledger.drop_preamble("no header here") == "no header here"
 
 
 def test_distill_runs_claude_without_tools_in_the_default_environment(tmp_path, monkeypatch):
@@ -1084,20 +1034,6 @@ def test_scrub_mode_also_scrubs_the_backup_the_dream_pass_left(tmp_path, monkeyp
     assert ran == ["scrub"]
 
 
-def test_dream_leaves_a_backup_without_token_shapes(tmp_path, monkeypatch):
-    path = tmp_path / "ledger.md"
-    key = _aws_key("5VEQ")
-    content = ledger.LEDGER_HEADER + "\n\n## 2026-09-06 entry\n- Outcome: saw %s\n" % key
-    path.write_text(content)
-    monkeypatch.setattr(ledger, "run_claude", lambda *a, **k: (content, None))
-    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "ledger.log"))
-    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: 0)
-    ledger.mode_dream({"LEDGER_FILE": str(path), "MODEL": "claude-sonnet-5-5"}, dry_run=False)
-    backup = (tmp_path / "ledger.md.bak").read_text()
-    assert key not in path.read_text() and key not in backup
-    assert backup == ledger.scrub_secrets(content)
-
-
 def test_a_ledger_write_keeps_the_mode_of_the_file(tmp_path, monkeypatch):
     path = tmp_path / "ledger.md"
     path.write_text(ledger.LEDGER_HEADER + "\n\n## 2026-01-01 | claude | x | 11111111\n- Outcome: saw %s\n" % _aws_key("5VEQ"))
@@ -1138,3 +1074,314 @@ def test_scrub_fails_when_another_run_holds_the_lock(tmp_path, monkeypatch, caps
     # The session hook still steps aside quietly when it meets the lock: the sweep catches up later.
     monkeypatch.setattr(ledger, "mode_session", lambda cfg, arg, dry_run: pytest.fail("ran without the lock"))
     assert _run_main(monkeypatch, tmp_path, path, "--session", "abcdef12") == 0
+
+
+# --- the weekly clean-up -------------------------------------------------------
+
+def _sid(n):
+    return "%08x-0000-4000-8000-000000000000" % n
+
+
+def _entry(day, n, threads="none", tool="claude --resume", text="did it", more=()):
+    ids = [n] + list(more)
+    return "\n".join(["## %s | proj | session %d | %s" % (day, n, _sid(n)[:8]),
+                      "- Outcome: %s" % text, "- Artifacts: none", "- Open threads: %s" % threads,
+                      "- On %s: %s" % (day[:10], text)]
+                     + ["- Resume: `%s %s` (in ~/proj)" % (tool, _sid(i)) for i in ids])
+
+
+def _ledger(*blocks):
+    return "\n\n".join((ledger.LEDGER_HEADER,) + blocks) + "\n"
+
+
+@pytest.fixture
+def dream(tmp_path, monkeypatch):
+    """Run the weekly pass on a ledger with a canned model reply; returns what it left behind."""
+    class Dream:
+        path = tmp_path / "vault" / "ledger.md"
+        history = tmp_path / "vault" / "ledger-history.md"
+        backups = tmp_path / "backups"
+        prompts, posted = [], []
+
+        def run(self, content=None, reply='{"promote": [], "closed": []}', err=None, before_reply=None):
+            if content is not None:
+                self.path.write_text(content)
+
+            def fake(prompt, cfg, timeout=None, thinking=True):
+                assert not thinking  # it shares the output limit, and a cut-off reply is useless
+                self.prompts.append(prompt)
+                if before_reply:
+                    before_reply()
+                return (None, err) if err else (reply, None)
+            monkeypatch.setattr(ledger, "run_claude", fake)
+            ledger.mode_dream({"LEDGER_FILE": str(self.path), "MODEL": "m"}, dry_run=False)
+            return self.path.read_text()
+
+    d = Dream()
+    d.prompts, d.posted = [], []
+    d.path.parent.mkdir()
+    monkeypatch.setattr(ledger, "BACKUP_DIR", str(d.backups))
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "run_post_sweep", lambda cfg, what: d.posted.append(what))
+    return d
+
+
+def test_cleanup_keeps_the_newest_entry_of_a_session_and_moves_the_rest(dream):
+    new, mid, old = _entry("2026-12-03", 1, text="third"), _entry("2026-12-02", 1), _entry("2026-12-01", 1, text="first")
+    other = _entry("2026-12-02", 2)
+    out = dream.run(_ledger(new, mid, other, old))
+    assert ledger.split_entries(out)[1:] == [new, other]
+    assert ledger.split_entries(dream.history.read_text()) == [mid, old]
+
+
+def test_cleanup_covers_codex_sessions(dream):
+    # A rewrite once dropped every Codex entry unnoticed: the check read only "claude --resume".
+    new, old = _entry("2026-12-03", 1, tool="codex resume"), _entry("2026-12-01", 1, tool="codex resume")
+    alone = _entry("2026-11-01", 2, tool="codex resume")
+    out = dream.run(_ledger(new, old, alone))
+    assert ledger.ledger_ids(out) == {_sid(1), _sid(2)}
+    assert ledger.split_entries(dream.history.read_text()) == [old]
+
+
+def test_an_entry_of_several_sessions_stays_until_each_has_a_newer_one(dream):
+    merged = _entry("2026-10-27/28", 1, more=[2])
+    out = dream.run(_ledger(_entry("2026-12-01", 1), merged))
+    assert merged in ledger.split_entries(out)
+    out = dream.run(_ledger(_entry("2026-12-02", 2), _entry("2026-12-01", 1), merged))
+    assert merged not in ledger.split_entries(out) and merged in dream.history.read_text()
+
+
+def test_a_merged_entry_does_not_hide_an_entry_of_one_of_its_sessions(dream):
+    # Its date is that of its newest session, so the other sessions' own entries can be newer than it.
+    merged, own = _entry("2026-10-28", 1, more=[2]), _entry("2026-10-27", 2)
+    assert ledger.split_entries(dream.run(_ledger(merged, own)))[1:] == [merged, own]
+
+
+def test_an_entry_with_a_resume_command_without_a_full_id_stays(dream):
+    odd = _entry("2026-12-01", 1) + "\n- Resume: `claude --resume abc`"
+    spaced = _entry("2026-12-01", 1) + "\n- Resume: `codex  resume \t%s`" % _sid(2)
+    unread = _entry("2026-12-01", 1) + "\n- Resume: `claude --resume` in ~/proj"
+    out = dream.run(_ledger(_entry("2026-12-02", 1), odd, spaced, unread))
+    assert {odd, spaced, unread} <= set(ledger.split_entries(out)) and not dream.history.exists()
+
+
+def test_an_entry_without_a_date_replaces_nothing(dream):
+    undated = _entry("2026-12-04", 1).replace("## 2026-12-04", "## undated")
+    dated = _entry("2026-12-03", 1)
+    assert dated in ledger.split_entries(dream.run(_ledger(_entry("2026-12-04", 2), undated, dated)))
+
+
+def test_an_empty_heading_does_not_stop_the_run(dream):
+    out = dream.run(_ledger(_entry("2026-12-02", 1), "## \n\ntext", _entry("2026-12-01", 1)))
+    assert "## \n\ntext" in out and dream.run() == out
+
+
+def test_a_session_id_quoted_in_the_text_does_not_cover_that_session(dream):
+    quoting = _entry("2026-12-03", 1, text="picked up `claude --resume %s`" % _sid(2))
+    quoted = _entry("2026-12-01", 2)
+    assert quoted in ledger.split_entries(dream.run(_ledger(quoting, quoted)))
+
+
+def test_cleanup_sorts_by_date_and_puts_the_promote_list_first(dream):
+    a, b, c = _entry("2026-10-01", 1), _entry("2026-10-27/28", 2), _entry("2026-10-27", 3)
+    undated = "## a heading without a date\n- Outcome: kept"
+    promote = ledger.PROMOTE_HEADING + "\n\n- none"
+    out = dream.run(_ledger(a, undated, promote, c, b))
+    assert ledger.split_entries(out) == [promote, b, c, a, undated]
+    assert out.startswith(ledger.LEDGER_HEADER + "\n\n" + ledger.PROMOTE_HEADING)
+    assert not dream.history.exists()
+
+
+def test_text_above_the_first_heading_stays(dream):
+    content = "# My ledger\n\nA note.\n\n" + _entry("2026-12-01", 1) + "\n"
+    assert dream.run(content).startswith("# My ledger\n\nA note.\n\n## Promote to memory")
+
+
+def test_a_second_run_changes_nothing_and_adds_nothing_to_the_history(dream):
+    out = dream.run(_ledger(_entry("2026-12-02", 1), _entry("2026-12-01", 1)))
+    history = dream.history.read_text()
+    assert dream.run() == out and dream.history.read_text() == history
+
+
+def test_nothing_is_written_when_a_session_or_an_entry_would_be_lost(dream, monkeypatch):
+    keep, gone = _entry("2026-12-02", 1), _entry("2026-12-01", 2, tool="codex resume")
+    content = _ledger(keep, gone)
+    for removed in ([], [gone]):  # dropped silently; moved although it is the session's only entry
+        monkeypatch.setattr(ledger, "consolidate", lambda c, removed=removed: (_ledger(keep), removed))
+        with pytest.raises(SystemExit) as exc:
+            dream.run(content)
+        assert exc.value.code == 1
+        assert dream.path.read_text() == content and not dream.history.exists() and not dream.backups.exists()
+
+
+def test_a_ledger_that_changed_under_the_run_is_left_alone(dream):
+    content = _ledger(_entry("2026-12-02", 1), _entry("2026-12-01", 1))
+    dream.path.write_text(content + "\nedited\n")
+    with pytest.raises(SystemExit):
+        ledger.rewrite_ledger(str(dream.path), content, *ledger.consolidate(content))
+    assert dream.path.read_text() == content + "\nedited\n"
+
+
+def test_an_entry_added_while_the_model_was_answering_survives(dream):
+    late = _entry("2026-12-05", 9)
+    out = dream.run(_ledger(_entry("2026-12-01", 1)),
+                    before_reply=lambda: ledger.append_entry({"LEDGER_FILE": str(dream.path)}, late))
+    assert late in ledger.split_entries(out)
+
+
+def test_the_model_sets_the_promote_list_and_closes_a_proven_thread(dream):
+    done = _entry("2026-12-03", 1, text="merged PR 12 and deployed it")
+    waiting = _entry("2026-12-01", 2, threads="PR 12 waits for review; verify production")
+    old_list = ledger.PROMOTE_HEADING + "\n\n- an old fact"
+    out = dream.run(_ledger(old_list, done, waiting), reply="```json\n" + json.dumps({
+        "promote": ["- a new\nfact"], "closed": [
+            {"entry": "E2", "thread": "PR 12 waits for review", "by": "E1", "quote": "merged PR 12 and deployed it"}]}) + "\n```")
+    assert ledger.split_entries(out)[0] == ledger.PROMOTE_HEADING + "\n\n- a new fact"
+    struck = "~~PR 12 waits for review~~ (done, see 2026-12-03 %s); verify production" % _sid(1)[:8]
+    assert ledger.split_entries(out)[2] == waiting.replace("PR 12 waits for review; verify production", struck)
+    assert ledger.split_entries(dream.history.read_text()) == [old_list, waiting]
+    assert "an old fact" in dream.prompts[0]
+
+
+def _closing(**over):
+    return dict({"entry": "E2", "thread": "deploy PR 12", "by": "E1", "quote": "merged PR 12 and deployed it"}, **over)
+
+
+@pytest.mark.parametrize("item", [
+    _closing(quote="words that are not there"), _closing(quote="merged PR"), _closing(quote="x" * 301),
+    _closing(quote="merged PR 12 and deployed it\n- Artifacts: none"),
+    _closing(thread="deploy PR 99"), _closing(thread=""), _closing(thread="- Open threads: deploy PR 12"),
+    _closing(thread="twice"), _closing(thread="old thing"), _closing(thread="deploy PR 1"), _closing(thread="none yet"),
+    _closing(thread="ship v1.2"), _closing(thread="PR 12"),
+    _closing(quote="deployed PR 12 in November"), _closing(quote="only the outcome says so"),
+    _closing(entry="E1", by="E2", thread="PR 13 waits", quote="started on the PR"),
+    _closing(by="E2", quote="started on the PR"), _closing(by="E9"), _closing(by="E0"),
+    _closing(entry=2), _closing(thread=None), {"entry": "E2", "by": "E1"}, "E2",
+])
+def test_a_closing_the_entries_do_not_prove_is_ignored(dream, item):
+    content = _ledger(_entry("2026-12-03", 1, threads="PR 13 waits", text="merged PR 12 and deployed it")
+                      .replace("- Artifacts:", "  only the outcome says so\n- Artifacts:")
+                      + "\n- On 2026-11-30: deployed PR 12 in November",
+                      _entry("2026-12-01", 2, threads="deploy PR 12; twice; twice; ~~a; old thing~~ (done); none yet; ship v1.2.1",
+                             text="started on the PR"))
+    out = dream.run(content, reply=json.dumps({"promote": [], "closed": [item]}))
+    assert ledger.split_entries(out)[1:] == ledger.split_entries(content)
+
+
+def test_several_threads_of_one_entry_can_be_marked(dream):
+    content = _ledger(_entry("2026-12-03", 1, text="merged PR 12 and deployed it"),
+                      _entry("2026-12-01", 2, threads="merge PR 12; deploy PR 12; tell Sam"))
+    reply = {"promote": [], "closed": [_closing(thread="merge PR 12"), _closing(), _closing()]}
+    out = dream.run(content, reply=json.dumps(reply))
+    done = "(done, see 2026-12-03 %s)" % _sid(1)[:8]
+    assert "- Open threads: ~~merge PR 12~~ %s; ~~deploy PR 12~~ %s; tell Sam\n" % (done, done) in out
+
+
+def test_an_outcome_proves_a_thread_only_in_an_entry_without_dated_lines(dream):
+    old = _entry("2026-12-01", 2, threads="deploy PR 12.")
+    proof = _entry("2026-12-03", 1, text="merged PR 12 and deployed it")
+    reply = json.dumps({"promote": [], "closed": [_closing()]})
+    day = "- On 2026-12-03: merged PR 12 and deployed it"
+    assert "~~deploy PR 12~~" in dream.run(_ledger(proof.replace(day + "\n", ""), old), reply=reply)
+    assert "~~" not in dream.run(_ledger(proof.replace(day, "- On 2026-12-03: wrote it up"), old), reply=reply)
+
+
+def test_an_entry_that_changed_while_the_model_was_answering_is_not_marked(dream):
+    content = _ledger(_entry("2026-12-03", 1, text="merged PR 12 and deployed it"), _entry("2026-12-01", 2, threads="deploy PR 12"))
+    out = dream.run(content, reply=json.dumps({"promote": [], "closed": [_closing()]}),
+                    before_reply=lambda: dream.path.write_text(dream.path.read_text().replace("and deployed it", "and undid it")))
+    assert "~~" not in out
+
+
+def test_a_run_marks_a_limited_number_of_threads(dream, monkeypatch):
+    monkeypatch.setattr(ledger, "MAX_CLOSED", 1)
+    content = _ledger(_entry("2026-12-03", 1, text="merged PR 12 and deployed it"),
+                      _entry("2026-12-01", 2, threads="merge PR 12; deploy PR 12"))
+    out = dream.run(content, reply=json.dumps({"promote": [], "closed": [_closing(thread="merge PR 12"), _closing()]}))
+    assert out.count("~~") == 2
+
+
+@pytest.mark.parametrize("reply", [
+    "", "I could not do that.", "[]", "{", '{"promote": []}', '{"promote": "x", "closed": []}',
+    '{"promote": [1], "closed": []}', json.dumps({"promote": ["x"] * 10, "closed": []}),
+    json.dumps({"promote": ["x" * 501], "closed": []}),
+])
+def test_a_refused_reply_keeps_the_cleanup_and_the_old_list_and_exits_1(dream, reply):
+    promote = ledger.PROMOTE_HEADING + "\n\n- an old fact"
+    new, old = _entry("2026-12-02", 1), _entry("2026-12-01", 1)
+    with pytest.raises(SystemExit) as exc:
+        dream.run(_ledger(new, promote, old), reply=reply)
+    assert exc.value.code == 1 and dream.posted == ["dream"]
+    assert ledger.split_entries(dream.path.read_text()) == [promote, new]
+
+
+def test_a_failed_model_call_keeps_the_cleanup(dream):
+    new, old = _entry("2026-12-02", 1), _entry("2026-12-01", 1)
+    with pytest.raises(SystemExit):
+        dream.run(_ledger(new, old), err="claude -p timed out after 900s")
+    assert ledger.split_entries(dream.path.read_text()) == [new] and dream.posted == ["dream"]
+
+
+def test_the_prompt_stays_bounded_and_shows_the_newest_entries(monkeypatch):
+    monkeypatch.setattr(ledger, "DREAM_INPUT_CHARS", 2000)
+    blocks = [_entry("2026-12-%02d" % (28 - n), n, threads="t%d {x}" % n) for n in range(28)]
+    prompt, shown = ledger.dream_prompt(_ledger(*blocks))
+    assert shown == blocks[:len(shown)] and 0 < len(shown) < 28
+    assert len(prompt) < 2000 + len(ledger.DREAM_INSTRUCTIONS) + 100
+    assert "E1 2026-12-28" in prompt and "t0 {x}" in prompt and "--resume" not in prompt
+
+
+def test_cleanup_keeps_dated_backups_outside_the_ledger_folder(dream, monkeypatch):
+    dream.backups.mkdir()
+    for n in range(10, 20):
+        (dream.backups / ("ledger.md.202611%d-033000" % n)).write_text("old")
+    (dream.backups / "ledger.md.notes").write_text("mine")
+    monkeypatch.setattr(ledger, "KEEP_BACKUPS", 3)
+    content = _ledger(_entry("2026-12-02", 1, text="saw " + _aws_key("5VEQ")), _entry("2026-12-01", 1))
+    out = dream.run(content)
+    names = sorted(os.listdir(dream.backups))
+    assert len(names) == 4 and "ledger.md.notes" in names
+    saved = "".join((dream.backups / n).read_text() for n in names)
+    assert "ending 5VEQ" in out and _aws_key("5VEQ") not in out + saved + dream.history.read_text()
+    assert sorted(os.listdir(dream.path.parent)) == ["ledger-history.md", "ledger.md"]
+
+
+def test_dream_dry_run_writes_nothing(dream, capsys):
+    content = _ledger(_entry("2026-12-02", 1), _entry("2026-12-01", 1))
+    dream.path.write_text(content)
+    ledger.mode_dream({"LEDGER_FILE": str(dream.path), "MODEL": "m"}, dry_run=True)
+    assert "would move 1 of 2 entries" in capsys.readouterr().out
+    assert dream.path.read_text() == content and os.listdir(dream.path.parent) == ["ledger.md"]
+
+
+def test_scrub_mode_also_scrubs_the_history(dream):
+    dream.path.write_text(_ledger(_entry("2026-12-02", 1)))
+    dream.history.write_text(ledger.HISTORY_HEADER + "\n" + _entry("2026-12-01", 1, text="saw " + _aws_key("5VEQ")) + "\n")
+    ledger.mode_scrub({"LEDGER_FILE": str(dream.path)}, dry_run=False)
+    assert "ending 5VEQ" in dream.history.read_text() and _aws_key("5VEQ") not in dream.history.read_text()
+
+
+def test_dream_waits_for_the_lock_and_then_fails_aloud(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "ledger.md"
+    path.write_text(_ledger(_entry("2026-12-02", 1), _entry("2026-12-01", 1)))
+    (tmp_path / "lock").mkdir()
+    slept = []
+    monkeypatch.setattr(ledger.time, "sleep", slept.append)
+    monkeypatch.setattr(ledger.time, "monotonic", lambda: 20.0 * len(slept))
+    assert _run_main(monkeypatch, tmp_path, path, "--dream") == 1
+    assert len(slept) == ledger.LOCK_WAIT_SECONDS // 20 and "held the lock" in capsys.readouterr().err
+    assert path.read_text().count("## 2026") == 2
+
+
+def test_a_sweep_keeps_its_lock_fresh(tmp_path, monkeypatch):
+    # A lock is broken after two hours, and a sweep with many sessions can take longer than that.
+    monkeypatch.setattr(ledger, "LOCK_DIR", str(tmp_path / "lock"))
+    monkeypatch.setattr(ledger, "LOG_FILE", str(tmp_path / "log"))
+    monkeypatch.setattr(ledger, "save_state", lambda state: None)
+    monkeypatch.setattr(ledger, "distill_session", lambda info, cfg: (_entry("2026-12-01", 1), None))
+    assert ledger.acquire_lock()
+    os.utime(tmp_path / "lock", (0, 0))
+    path = _rollout(tmp_path, [_meta(), _user("Fix the flaky broker test"), _assistant("Done.")])
+    cfg = {"LEDGER_FILE": str(tmp_path / "ledger.md"), "MIN_NEW_PROMPTS": 1, "BACKFILL_MAX_AGE_DAYS": 0}
+    assert ledger.process_one(CODEX_ID, str(path), cfg, {}, dry_run=False) == "distilled"
+    assert not ledger.acquire_lock()

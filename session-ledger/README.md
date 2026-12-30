@@ -4,7 +4,7 @@ Automatic catalog of every Claude Code and Codex CLI session. Each session gets 
 distilled entry (outcome, artifacts, open threads, what happened on each of
 its recent days, resume command) appended to a single markdown ledger file,
 newest first. A sweep at 02:30 and 19:30 catches sessions the SessionEnd hook
-missed, and a weekly "dream" pass consolidates the file. The evening sweep
+missed, and a weekly "dream" pass cleans the file up. The evening sweep
 distills sessions that are still open, so a digest that runs at night sees
 the day's work.
 
@@ -122,6 +122,7 @@ Other files:
 - `~/.claude/session-ledger.state.json` tracks per-session progress
 - `~/.claude/session-ledger.log` one line per action or skip
 - `~/.claude/session-ledger.lock` prevents hook and cron collisions
+- `~/.claude/session-ledger-backups/` the ledger before each weekly clean-up
 - `~/.claude/session-ledger-runs/` cwd for `claude -p` calls (recursion
   guard: sessions created there are never cataloged)
 
@@ -164,8 +165,8 @@ side with nothing between them but punctuation, the first a `host:port` URL
 with no path and the second holding an `@`, read as one URL with a user and a
 password and become a single `[credentials removed]` marker.
 
-`--scrub` applies the same pass to a ledger written before this existed and to
-the `.bak` file the dream pass leaves next to it, then runs the post-sweep
+`--scrub` applies the same pass to a ledger written before this existed, to its
+history and to the `.bak` file older versions left next to it, then runs the post-sweep
 command whether or not anything changed. It exits non-zero
 when that command fails, and when another run holds the lock (nothing is
 changed then; run it again). With `--dry-run` it prints how many lines it would
@@ -173,25 +174,45 @@ change or remove.
 
 ## How the dream pass works
 
-Weekly, `--dream` sends the whole ledger to `claude -p` and rewrites it in
-place: duplicate or related entries merge, resolved threads get marked
-closed, and every `claude --resume <id>` line is preserved. It also puts a
-short `## Promote to memory` section at the top with durable facts worth
-adding to long-term memory, for human review. The previous version is kept
-at `LEDGER_FILE.bak`. A malformed response leaves the ledger untouched and
-the run exits non-zero. A response that merely drops some entries (large
-ledgers reliably lose a few) is repaired: the missing entries are restored
-verbatim from the original file and the pass proceeds.
+Weekly, `--dream` cleans up the ledger in code and then asks the model for two
+short lists. The model never rewrites the file, so a ledger of any size works.
+
+The clean-up:
+
+- Entries are sorted by date, newest first.
+- A session keeps its newest entry. Older ones move, word for word, to
+  `<ledger name>-history.md` next to the ledger, which is only ever added to.
+- An entry that covers several sessions (older versions merged related work)
+  stays until each of them has a newer entry of its own.
+
+The model then reads the newest entries, up to 150,000 characters, and answers
+with JSON:
+
+- Facts for the `## Promote to memory` section at the top, for human review.
+- Open threads that a newer entry shows finished, each with a quote that proves
+  it. A thread is marked only when it is a whole item of its line and the quote
+  stands word for word in what the newer entry says about a later or the same
+  day. It is struck through in place, `~~thread~~ (done, see <date> <id>)`, so
+  a wrong call hides nothing, and the entry as it was goes to the history.
+
+Nothing is written unless every session id, Claude Code or Codex, is still in
+the ledger and every entry is in the ledger or the history. Otherwise the run
+leaves the files alone and exits non-zero. When the model call fails or its
+answer has the wrong shape, the clean-up stays, the old promote list stays, and
+the run exits non-zero. Each write is preceded by a dated copy of the ledger in
+`~/.claude/session-ledger-backups/`; the newest eight are kept.
+
+When another run holds the lock, `--dream` waits up to 15 minutes and then
+fails, because its next chance is a week away.
 
 ## Cost
 
 Sonnet by default. Roughly one short call per active session per day (the
-excerpt is capped at 10k characters), plus one larger call per week for the
+excerpt is capped at `MAX_EXCERPT_CHARS`), plus one larger call per week for the
 dream pass. A day with five active sessions costs a few cents.
 
-Distill calls get five minutes each. The dream call rewrites the whole file
-and is allowed thirty minutes; a ledger of around 80 entries needs more than
-five, so expect the Sunday run to take a while.
+Distill calls get five minutes each, the dream call fifteen. It usually
+answers within a minute.
 
 ## Uninstall
 
@@ -203,5 +224,5 @@ rm ~/Library/LaunchAgents/com.claude-session-ledger.*.plist
 
 Then remove the `session-ledger` entry from `hooks.SessionEnd` in
 `~/.claude/settings.json`, and optionally delete
-`~/.claude/session-ledger.{env,state.json,log}` and
-`~/.claude/session-ledger-runs/`.
+`~/.claude/session-ledger.{env,state.json,log}`,
+`~/.claude/session-ledger-runs/` and `~/.claude/session-ledger-backups/`.
