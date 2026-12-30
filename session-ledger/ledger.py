@@ -1727,12 +1727,17 @@ def review_ledger(cfg):
     """Ask the model what to promote and which threads are finished; apply it. Returns an error or None."""
     ledger = cfg["LEDGER_FILE"]
     prompt, shown = dream_prompt(read_text(ledger))
-    out, err = run_claude(prompt, cfg, timeout=DREAM_TIMEOUT_SECONDS, thinking=False)
-    if err:
-        return err
-    reply = parse_dream_reply(out)
+    for attempt in (1, 2):  # a malformed reply is a one-off, and the next run is a week away
+        out, err = run_claude(prompt, cfg, timeout=DREAM_TIMEOUT_SECONDS, thinking=False)
+        if err:
+            return err
+        reply = parse_dream_reply(out)
+        if reply is not None:
+            break
+        log("dream: reply %d of 2 was not the JSON asked for: %d characters, %r...%r"
+            % (attempt, len(out), out[:80], out[-80:]))
     if reply is None:
-        return "the model's reply was not the JSON asked for (%r...)" % out[:80]
+        return "the model's reply was not the JSON asked for, twice (%r...)" % out[:80]
     promote, closed = reply
     raw = read_text(ledger)
     blocks = split_entries(raw)

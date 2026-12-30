@@ -197,9 +197,9 @@ with JSON:
 
 Nothing is written unless every session id, Claude Code or Codex, is still in
 the ledger and every entry is in the ledger or the history. Otherwise the run
-leaves the files alone and exits non-zero. When the model call fails or its
-answer has the wrong shape, the clean-up stays, the old promote list stays, and
-the run exits non-zero. Each write is preceded by a dated copy of the ledger in
+leaves the files alone and exits non-zero. An answer with the wrong shape is
+asked for once more. When that fails too, or the model call itself fails, the
+clean-up stays, the old promote list stays, and the run exits non-zero. Each write is preceded by a dated copy of the ledger in
 `~/.claude/session-ledger-backups/`; the newest eight are kept.
 
 When another run holds the lock, `--dream` waits up to 15 minutes and then

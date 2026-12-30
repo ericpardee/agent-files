@@ -1112,7 +1112,7 @@ def dream(tmp_path, monkeypatch):
                 self.prompts.append(prompt)
                 if before_reply:
                     before_reply()
-                return (None, err) if err else (reply, None)
+                return (None, err) if err else (reply if isinstance(reply, str) else next(reply), None)
             monkeypatch.setattr(ledger, "run_claude", fake)
             ledger.mode_dream({"LEDGER_FILE": str(self.path), "MODEL": "m"}, dry_run=False)
             return self.path.read_text()
@@ -1311,8 +1311,14 @@ def test_a_refused_reply_keeps_the_cleanup_and_the_old_list_and_exits_1(dream, r
     new, old = _entry("2026-12-02", 1), _entry("2026-12-01", 1)
     with pytest.raises(SystemExit) as exc:
         dream.run(_ledger(new, promote, old), reply=reply)
-    assert exc.value.code == 1 and dream.posted == ["dream"]
+    assert exc.value.code == 1 and dream.posted == ["dream"] and len(dream.prompts) == 2
     assert ledger.split_entries(dream.path.read_text()) == [promote, new]
+
+
+def test_a_malformed_reply_is_asked_for_again(dream):
+    replies = iter(['{"promote": ["a "quoted" fact"], "closed": []}', '{"promote": ["a fact"], "closed": []}'])
+    out = dream.run(_ledger(_entry("2026-12-02", 1)), reply=replies)
+    assert ledger.split_entries(out)[0].endswith("- a fact") and len(dream.prompts) == 2
 
 
 def test_a_failed_model_call_keeps_the_cleanup(dream):
@@ -1320,6 +1326,7 @@ def test_a_failed_model_call_keeps_the_cleanup(dream):
     with pytest.raises(SystemExit):
         dream.run(_ledger(new, old), err="claude -p timed out after 900s")
     assert ledger.split_entries(dream.path.read_text()) == [new] and dream.posted == ["dream"]
+    assert len(dream.prompts) == 1  # a timeout or a usage limit is not retried
 
 
 def test_the_prompt_stays_bounded_and_shows_the_newest_entries(monkeypatch):
