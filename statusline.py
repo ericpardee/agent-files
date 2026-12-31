@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code status line: account badge, model and effort, output style,
-directory and branch on line one; context bar, cost, and elapsed time on line two.
+directory and branch on line one; context bar, cost, and elapsed time on line two;
+the session ID, which `claude --resume <id>` takes, on line three.
 
 Reads the status JSON Claude Code passes on stdin. Wire it in settings.json:
     "statusLine": {"type": "command", "command": "python3 ~/path/to/statusline.py"}
@@ -74,7 +75,7 @@ STYLE_LABELS = {
 style = ((data.get('output_style') or {}).get('name') or '').strip()
 style = STYLE_LABELS.get(style.lower(), style)
 
-CYAN, GREEN, YELLOW, RED, BLUE, RESET = '\033[36m', '\033[32m', '\033[33m', '\033[31m', '\033[94m', '\033[0m'
+CYAN, GREEN, YELLOW, RED, BLUE, DIM, RESET = '\033[36m', '\033[32m', '\033[33m', '\033[31m', '\033[94m', '\033[2m', '\033[0m'
 style = f" 🎭 {BLUE}{style}{RESET}" if style else ""
 
 bar_color = RED if pct >= 90 else YELLOW if pct >= 70 else GREEN
@@ -91,3 +92,6 @@ except (OSError, subprocess.CalledProcessError):
 
 print(f"{account_badge()}{CYAN}[{model}{effort}]{RESET}{style} 📁 {directory}{branch}")
 print(f"{bar_color}{bar}{RESET} {pct}% | {YELLOW}${cost:.2f}{RESET} | ⏱️ {mins}m {secs}s")
+session = data.get('session_id') or ''
+if session:
+    print(f"{DIM}{session}{RESET}")
